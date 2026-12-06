@@ -1,6 +1,6 @@
-# MicroDNA Map v2.0
+# MicroDNA Map
 
-MicroDNA Map v2.0 is an integrated computational platform for extrachromosomal circular DNA (eccDNA / microDNA) identification, annotation, and benchmark evaluation. The framework integrates a 1D ResNet-SelfAttention deep learning classifier, a two-stage sliding-window refinement mechanism, and micro-scale local coverage profiling algorithm (`micro_coverage`) designed specifically to address the physical resolution of microDNA.
+MicroDNA Map is an integrated computational platform for extrachromosomal circular DNA (eccDNA / microDNA) identification, annotation, and benchmark evaluation. The framework integrates a 1D ResNet-SelfAttention deep learning classifier, a two-stage sliding-window refinement mechanism, and micro-scale local coverage profiling algorithm (`micro_coverage`) designed specifically to address the physical resolution of microDNA.
 
 ---
 
