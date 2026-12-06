@@ -1,6 +1,6 @@
-# MicroDNA Map v2.0
+# MicroDNA Map
 
-MicroDNA Map v2.0 是一个用于染色体外环状 DNA（eccDNA / microDNA）识别、注释与基准评测的计算平台。该平台结合了一维 ResNet-SelfAttention 深度学习网络、双层滑动窗口聚合机制，以及本项目自研的微尺度局部覆盖度分析算法（`micro_coverage`），专门针对 microDNA 物理尺度特征进行富集区捕获。
+MicroDNA Map 是一个用于染色体外环状 DNA（eccDNA / microDNA）识别、注释与基准评测的计算平台。该平台结合了一维 ResNet-SelfAttention 深度学习网络、双层滑动窗口聚合机制，以及本项目自研的微尺度局部覆盖度分析算法（`micro_coverage`），专门针对 microDNA 物理尺度特征进行富集区捕获。
 
 ---
 
