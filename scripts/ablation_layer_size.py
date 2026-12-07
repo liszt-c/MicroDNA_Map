@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""
-scripts/ablation_layer_size.py - LAYER_SIZE 消融实验一键运行
+"""Run channel-capacity (LAYER_SIZE) ablation sweeps across ResNet-ConvSA widths.
 
-用法:
-  python scripts/ablation_layer_size.py --sizes 8 16 32 64
+Usage:
+  python scripts/ablation_layer_size.py --sizes 8 16 32 64 --balanced
   python scripts/ablation_layer_size.py --dry-run
 """
 import argparse
@@ -186,24 +185,24 @@ def print_summary(csv_path: Path):
 
 
 def main():
-    p = argparse.ArgumentParser(description='LAYER_SIZE 消融实验',
+    p = argparse.ArgumentParser(description='Run LAYER_SIZE ablation experiments for ResNet-ConvSA.',
                                 formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument('--sizes', nargs='+', type=int, default=DEFAULT_SIZES,
-                   help='待测试的 LAYER_SIZE 列表')
+                   help='List of base LAYER_SIZE channel widths to evaluate')
     p.add_argument('--batch-size', type=int, default=256,
-                   help='训练 batch size')
+                   help='Training batch size')
     p.add_argument('--epochs', type=int, default=40,
-                   help='每个配置的训练轮数')
+                   help='Base training epochs per configuration')
     p.add_argument('--seed', type=int, default=42,
-                   help='随机种子')
+                   help='Random seed')
     p.add_argument('--balanced', action='store_true',
-                   help='启用类别平衡采样')
+                   help='Enable class-balanced weighted sampling')
     p.add_argument('--csv-path', type=Path, default=CSV_PATH,
-                   help='结果 CSV 输出路径')
+                   help='Output CSV path for ablation summary metrics')
     p.add_argument('--dry-run', action='store_true',
-                   help='预览将要运行的配置')
+                   help='Preview configurations without running training')
     p.add_argument('--rerun-failed', action='store_true',
-                   help='重新运行失败的配置')
+                   help='Re-run configurations that previously failed')
     args = p.parse_args()
 
     ABLATION_ROOT.mkdir(parents=True, exist_ok=True)

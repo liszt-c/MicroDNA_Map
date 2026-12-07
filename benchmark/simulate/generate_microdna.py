@@ -4,21 +4,30 @@
 generate_microdna.py
 ====================
 
-从参考基因组随机选取位置，或从已有的真实 microDNA 序列数据库
-（FASTA 文件）中读取序列，生成模拟 microDNA 的 truth BED、FASTA
-和 junction 信息。
+Randomly sample genomic intervals from a reference genome, or load real
+microDNA sequences from FASTA files, to generate simulated microDNA truth BED,
+FASTA templates, and junction metadata.
 
-支持两种模式：
-  1. 随机模式（默认）：从参考基因组随机选取区域作为 microDNA body。
-  2. 真实模式：指定 --input_fasta_dir 指向包含 .fa 文件的目录或特定的 .fa 文件，
-     从这些文件中读取真实 microDNA 序列作为 body。
-     *新增限制*: 若提供 --background_chroms，则仅使用来自指定背景染色体的真实序列。
+Supported modes:
+1. Random mode (default): randomly sample microDNA body regions from the reference genome.
+2. Real-sequence mode: pass --input_fasta_dir pointing to a FASTA file or directory of
+   .fa/.fasta files to use real microDNA sequences as circular bodies. If
+   --background_chroms is specified, only sequences from those chromosomes are retained.
 
-输出：
-  - microdna_truth.bed
-  - microdna_sequences.fa
-  - microdna_circular_templates.fa
-  - junction_info.tsv
+Template files:
+- microdna_sequences.fa: linear context sequences with flanks (upstream + body + downstream)
+- microdna_circular_templates.fa: pure circular body sequences strictly covering [start, end),
+  ensuring the head-to-tail breakpoint aligns identically between Circle-seq, WGS
+  simulations, and microdna_truth.bed.
+
+Outputs:
+- microdna_truth.bed
+- microdna_sequences.fa
+- microdna_circular_templates.fa
+- junction_info.tsv
+
+Usage:
+    python benchmark/simulate/generate_microdna.py --genome_path refs/hg19.fa --num_sites 10000
 """
 
 from __future__ import annotations
@@ -32,14 +41,14 @@ from typing import Dict, List, Optional, Tuple
 
 import pysam
 
-# 项目路径定位
+# Project path resolution
 BENCHMARK_DIR = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_OUTPUT_DIR = BENCHMARK_DIR / "results" / "truth"
 DEFAULT_CONFIG = BENCHMARK_DIR / "config.yaml"
 DEFAULT_FLANK = 50
-DEFAULT_NUM_SITES = 1000
+DEFAULT_NUM_SITES = 10000
 DEFAULT_MIN_LEN = 200
 DEFAULT_MAX_LEN = 800
 DEFAULT_SEED = 42
@@ -52,21 +61,21 @@ def load_yaml_config(config_path: Path) -> dict:
     try:
         import yaml
     except ImportError:
-        print("[WARN] PyYAML 未安装，将使用默认参数。", file=sys.stderr)
+        print("[WARN] PyYAML is not installed; falling back to default parameters.", file=sys.stderr)
         return {}
     with open(config_path, "r", encoding="utf-8") as f:
         try:
             cfg = yaml.safe_load(f)
             return cfg if isinstance(cfg, dict) else {}
         except yaml.YAMLError as e:
-            print(f"[WARN] config.yaml 解析失败: {e}", file=sys.stderr)
+            print(f"[WARN] Failed to parse config.yaml: {e}", file=sys.stderr)
             return {}
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Generate simulated microDNA.")
     parser.add_argument("--num_sites", type=int, default=None,
-                        help="Number of microDNA sites to generate (default: from config or 1000)")
+                        help="Number of microDNA sites to generate (default: from config or 10000)")
     parser.add_argument("--min_len", type=int, default=None,
                         help="Minimum microDNA body length (default: 200)")
     parser.add_argument("--max_len", type=int, default=None,
@@ -81,7 +90,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output_dir", type=str, default=None,
                         help="Output directory (default: benchmark/results/truth)")
     parser.add_argument("--flank", type=int, default=None,
-                        help="Length of upstream/downstream flanking sequence (default: 50)")
+                        help="Length of upstream/downstream flanking sequence for linear context (default: 50)")
     parser.add_argument("--input_fasta_dir", type=str, default=None,
                         help="Directory or File containing real microDNA FASTA sequences. "
                              "If provided, will use these sequences as microDNA bodies.")
@@ -113,7 +122,7 @@ def load_gap_regions(gap_bed: Optional[str]) -> Dict[str, List[Tuple[int, int]]]
         return gaps
     gap_path = Path(gap_bed)
     if not gap_path.exists():
-        print(f"[WARN] gap BED 文件不存在: {gap_path}", file=sys.stderr)
+        print(f"[WARN] Gap BED file not found: {gap_path}", file=sys.stderr)
         return gaps
     with open(gap_path, "r") as f:
         for line in f:
@@ -146,22 +155,22 @@ def write_fasta_record(f, header: str, sequence: str, line_width: int = 80) -> N
 
 def parse_fasta_header(header: str) -> Optional[Tuple[str, int, int]]:
     """
-    极度鲁棒的 FASTA 头部解析器。
-    完美处理浮点数问题，例如: >chr13:52514242.0-52514642.0
+    Robust FASTA header parser handling floating-point coordinates such as:
+    >chr13:52514242.0-52514642.0
     """
     header = header.strip()
     if header.startswith(">"):
         header = header[1:]
-    
-    # 忽略 | 分隔符后面的内容，直接找 chrom:start-end
+
+    # Scan pipe-delimited segments directly for chrom:start-end
     for seg in header.split("|"):
-        # 匹配: 染色体名 + 冒号 + 数字(允许跟.0) + 连字符 + 数字(允许跟.0)
+        # Match: chrom:int(.0)-int(.0)
         match = re.search(r"([a-zA-Z0-9_]+):(\d+)(?:\.\d+)?-(\d+)(?:\.\d+)?", seg)
         if match:
             chrom = match.group(1).strip()
             start = int(match.group(2))
             end = int(match.group(3))
-            
+
             if start >= 0 and end > start:
                 return chrom, start, end
     return None
@@ -169,13 +178,13 @@ def parse_fasta_header(header: str) -> Optional[Tuple[str, int, int]]:
 
 def read_real_microdna_fasta(input_path: Path, allowed_chroms: Optional[set] = None) -> List[Tuple[str, int, int, str]]:
     records = []
-    
-    # 修复：同时支持传入文件目录和单个文件
+
+    # Support both directory and single-file inputs
     if input_path.is_dir():
         fa_files = list(input_path.glob("*.fa")) + list(input_path.glob("*.fasta"))
     else:
         fa_files = [input_path]
-        
+
     for fa_file in fa_files:
         with open(fa_file, "r", encoding="utf-8") as f:
             current_header = None
@@ -223,7 +232,7 @@ def generate_from_real_fasta(
         selected = random.sample(records, num_sites)
     else:
         selected = records
-        print(f"[WARN] 符合条件的真实 microDNA 记录数 ({len(records)}) 少于目标数量 ({num_sites})，将使用全部记录。")
+        print(f"[WARN] Eligible real microDNA records ({len(records)}) fewer than requested ({num_sites}); using all records.")
 
     truth_bed = output_dir / "microdna_truth.bed"
     truth_fasta = output_dir / "microdna_sequences.fa"
@@ -263,7 +272,8 @@ def generate_from_real_fasta(
                 downstream = downstream + "N" * (flank - len(downstream))
 
             linear_seq = upstream + body_seq + downstream
-            circular_seq = body_seq + downstream + upstream
+            # Circular template uses only the pure body so the head-to-tail breakpoint aligns with [start, end)
+            circular_seq = body_seq
 
             micro_id = f"microdna_{idx}"
 
@@ -273,7 +283,7 @@ def generate_from_real_fasta(
             junc_f.write(f"{micro_id}\t{chrom}\t{start}\t{start}\t{end}\n")
 
             if (idx + 1) % 100 == 0:
-                print(f"[INFO] 已处理 {idx + 1}/{len(selected)} 条真实序列")
+                print(f"[INFO] Processed {idx + 1}/{len(selected)} real sequences")
 
 
 def generate_random(
@@ -334,7 +344,8 @@ def generate_random(
 
                 used_sites.add((chrom, start, end))
                 linear_seq = upstream + body + downstream
-                circular_seq = body + downstream + upstream
+                # Circular template uses only the pure body so the head-to-tail breakpoint aligns with [start, end)
+                circular_seq = body
                 micro_id = f"microdna_{site_idx}"
 
                 bed_f.write(f"{chrom}\t{start}\t{end}\t{body_len}\t{micro_id}\n")
@@ -343,13 +354,13 @@ def generate_random(
                 junc_f.write(f"{micro_id}\t{chrom}\t{start}\t{start}\t{end}\n")
 
                 if (site_idx + 1) % 100 == 0:
-                    print(f"[INFO] 已生成 {site_idx + 1}/{num_sites}")
+                    print(f"[INFO] Generated {site_idx + 1}/{num_sites}")
                 site_idx += 1
                 success = True
                 break
 
             if not success:
-                print(f"[ERROR] 位点 {site_idx} 生成失败。", file=sys.stderr)
+                print(f"[ERROR] Failed to generate site {site_idx}.", file=sys.stderr)
                 sys.exit(1)
 
 
@@ -378,18 +389,18 @@ def main() -> None:
             output_dir = DEFAULT_OUTPUT_DIR
 
     if not genome_path:
-        print("[ERROR] 未提供参考基因组路径。", file=sys.stderr)
+        print("[ERROR] Reference genome path not provided.", file=sys.stderr)
         sys.exit(1)
     genome_path = Path(genome_path)
     if not genome_path.exists():
-        print(f"[ERROR] 参考基因组文件不存在: {genome_path}", file=sys.stderr)
+        print(f"[ERROR] Reference genome file not found: {genome_path}", file=sys.stderr)
         sys.exit(1)
 
     if min_len <= 0 or max_len < min_len:
-        print("[ERROR] 长度参数无效。", file=sys.stderr)
+        print("[ERROR] Invalid length parameters.", file=sys.stderr)
         sys.exit(1)
     if flank < 0:
-        print("[ERROR] flank 不能为负数。", file=sys.stderr)
+        print("[ERROR] flank cannot be negative.", file=sys.stderr)
         sys.exit(1)
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -397,27 +408,27 @@ def main() -> None:
     try:
         fasta = pysam.FastaFile(str(genome_path))
     except Exception as e:
-        print(f"[ERROR] 无法打开参考基因组: {e}", file=sys.stderr)
+        print(f"[ERROR] Failed to open reference genome: {e}", file=sys.stderr)
         sys.exit(1)
 
     gap_dict = load_gap_regions(gap_bed)
 
-    # 确定允许的染色体列表
+    # Determine allowed chromosomes
     allowed_chroms = None
     if args.background_chroms:
         allowed_chroms = set(c.strip() for c in args.background_chroms.split(",") if c.strip())
-        print(f"[INFO] 限制 microDNA 提取来源为以下染色体: {allowed_chroms}")
+        print(f"[INFO] Restricting microDNA extraction to chromosomes: {allowed_chroms}")
 
     if args.input_fasta_dir:
         input_path = Path(args.input_fasta_dir)
         if not input_path.exists():
-            print(f"[ERROR] 指定的真实 FASTA 输入不存在: {input_path}", file=sys.stderr)
+            print(f"[ERROR] Specified real FASTA input not found: {input_path}", file=sys.stderr)
             sys.exit(1)
-        print(f"[INFO] 从真实 microDNA FASTA 读取序列: {input_path}")
+        print(f"[INFO] Reading sequences from real microDNA FASTA: {input_path}")
         records = read_real_microdna_fasta(input_path, allowed_chroms)
-        print(f"[INFO] 读取到 {len(records)} 条可用的真实序列")
+        print(f"[INFO] Loaded {len(records)} usable real sequences")
         if len(records) == 0:
-            print("[ERROR] 未读取到有效序列。如果使用了 quick 模式，请确保原始数据中包含背景染色体的序列。", file=sys.stderr)
+            print("[ERROR] No valid sequences loaded. In quick mode, ensure the input data includes sequences from background chromosomes.", file=sys.stderr)
             sys.exit(1)
 
         generate_from_real_fasta(
@@ -430,16 +441,16 @@ def main() -> None:
             gap_dict=gap_dict,
         )
     else:
-        print(f"[INFO] 随机模式：从参考基因组选取 microDNA 位点")
-        # 如果提供了 background_chroms，则从中抽取；否则用主染色体
+        print("[INFO] Random mode: sampling microDNA loci from reference genome")
+        # Use background_chroms if supplied; otherwise standard nuclear chromosomes
         if allowed_chroms:
             chroms = [c for c in fasta.references if c in allowed_chroms]
         else:
             default_chroms = [f"chr{i}" for i in range(1, 23)] + ["chrX", "chrY"]
             chroms = [c for c in fasta.references if c in default_chroms]
-            
+
         if not chroms:
-            print("[ERROR] 参考基因组中未找到指定的染色体。", file=sys.stderr)
+            print("[ERROR] No matching target chromosomes found in reference genome.", file=sys.stderr)
             sys.exit(1)
         lengths = [fasta.get_reference_length(c) for c in chroms]
 
@@ -457,7 +468,7 @@ def main() -> None:
         )
 
     fasta.close()
-    print("[INFO] 模拟 microDNA 生成完成。")
+    print("[INFO] Simulated microDNA generation completed.")
 
 
 if __name__ == "__main__":

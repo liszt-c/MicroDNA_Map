@@ -1,3 +1,5 @@
+# benchmark/config_random.yaml - Spike-in simulation negative control config (random genomic fragments)
+
 experiment:
   name: "MicroDNA_Map_vs_CircleMap_SpikeIn_Random"
   seed: 42
@@ -28,12 +30,16 @@ sequencing:
   error_rate: 0.001
 
 circseq:
-  junction_enrichment: 0.7
-  coverage_per_copy: 30
+  junction_enrichment: 0.0
+  coverage_per_copy: 3
+  linear_background_ratio: 0.05
 
 detection:
   microdna_map_model: "./models/hnm3_size8_newdata.pth"
-  microdna_map_limit: "0.85"
+  microdna_map_limit: "0.75"
+  pipeline: "micro_coverage"
+  fold_change: 1.15
+  fold_change_1x: 1.05
   circlemmap_threads: 8
   threads: 8
 

@@ -1,6 +1,4 @@
-"""
-src/dataloader.py - PyTorch Dataset 与染色体平衡 5 折交叉验证分流器
-"""
+"""Lazy byte-offset FASTA dataset and balanced chromosome-grouped 5-fold CV splitters."""
 import os
 import random
 from pathlib import Path
@@ -28,7 +26,7 @@ OTHER_LABEL = 0      # otherDNA / genomic background (Negative)
 
 
 def normalize_chrom_name(chrom: str) -> str:
-    """标准化染色体名称，消除大小写与 'chr' 前缀差异"""
+    """Normalize chromosome names across case variants and optional 'chr' prefixes."""
     if not chrom:
         return ""
     c = str(chrom).strip()
@@ -44,7 +42,7 @@ def normalize_chrom_name(chrom: str) -> str:
     return f"chr{suffix}" if not c.startswith("chr") else c
 
 
-# 构建染色体 -> Fold 映射查找表
+# Chromosome-to-fold lookup table
 _CHROM_TO_FOLD_MAP: Dict[str, int] = {}
 for _f_idx, _c_list in enumerate(CHROM_FOLDS):
     for _c in _c_list:
@@ -55,26 +53,26 @@ for _f_idx, _c_list in enumerate(CHROM_FOLDS):
 
 
 def get_chrom_fold(chrom: str) -> int:
-    """获取指定染色体归属的 Fold 索引 (0 到 NUM_CV_FOLDS-1)"""
+    """Return the CV fold index (0 to NUM_CV_FOLDS - 1) assigned to `chrom`."""
     norm = normalize_chrom_name(chrom)
     if norm in _CHROM_TO_FOLD_MAP:
         return _CHROM_TO_FOLD_MAP[norm]
     bare = norm[3:] if norm.startswith("chr") else norm
     if bare in _CHROM_TO_FOLD_MAP:
         return _CHROM_TO_FOLD_MAP[bare]
-    # 对未命名的非典型 contig 采用哈希确定性分流，绝不丢失数据
+    # Deterministically route unplaced contigs via hash so no records are dropped
     return abs(hash(norm)) % NUM_CV_FOLDS
 
 
 def seed_worker(worker_id: int):
-    """DataLoader worker 初始化: 设置独立的随机种子"""
+    """Initialize per-worker RNG seeds for PyTorch DataLoader workers."""
     worker_seed = torch.initial_seed() % (2 ** 32)
     np.random.seed(worker_seed)
     random.seed(worker_seed)
 
 
 class MicroDNADataset(Dataset):
-    """从 FASTA 文件以惰性二进制寻道方式加载序列，并记录染色体属性"""
+    """FASTA dataset using byte-offset indexing for lazy sequence loading."""
 
     def __init__(self, fasta_path, fallback_label: int = None):
         self.fasta_path = Path(fasta_path)
@@ -173,7 +171,7 @@ class MicroDNADataset(Dataset):
 
 
 class CombinedMicroDNADataset(Dataset):
-    """联合正例 (eccDNA.fa) 与负例 (otherDNA.fa)"""
+    """Combined positive (eccDNA.fa) and negative (otherDNA.fa) FASTA dataset."""
 
     def __init__(self, ecc_path=None, other_path=None):
         ecc_path = Path(ecc_path) if ecc_path else PROCESSED_DATA_DIR / "eccDNA.fa"
@@ -205,7 +203,7 @@ class CombinedMicroDNADataset(Dataset):
 
 
 def subset_labels(full_ds: CombinedMicroDNADataset, subset: Subset) -> np.ndarray:
-    """提取子集样本标签数组"""
+    """Extract an integer label array for all indices in `subset`."""
     return np.array([full_ds.label_of(i) for i in subset.indices], dtype=np.int64)
 
 
@@ -218,28 +216,26 @@ def build_chromosome_cv_loaders(
     ecc_path=None,
     other_path=None,
 ) -> Tuple[DataLoader, DataLoader, DataLoader, CombinedMicroDNADataset, Subset, Subset, Subset]:
-    """
-    构建平衡型染色体 5 折交叉验证数据加载器。
-    
-    分区协议:
-      - Test Fold: fold_idx = test_fold % 5 (完全独立的测试染色体)
-      - Val Fold:  fold_idx = (test_fold + 1) % 5 (验证与早停染色体)
-      - Train Folds: 其余 3 个 Fold 的全部染色体
-    
-    :param test_fold: 当前作为测试集的 Fold 索引 (0 到 4)
-    :param balanced: 训练集是否启用按类加权平衡采样
+    """Build balanced chromosome-grouped 5-fold cross-validation DataLoaders.
+
+    Partitioning scheme:
+      - Test Fold: fold_idx = test_fold % 5 (held-out test chromosomes)
+      - Val Fold:  fold_idx = (test_fold + 1) % 5 (early stopping and LR selection)
+      - Train Folds: remaining 3 folds
+
+    Args:
+        test_fold: Fold index (0..4) held out for testing.
+        balanced: Enable WeightedRandomSampler for class-balanced training batches.
     """
     dataset = CombinedMicroDNADataset(ecc_path, other_path)
     total_samples = len(dataset)
 
-    # 1. 扫描全量样本，按染色体硬分配至 5 个 Fold
     fold_indices: List[List[int]] = [[] for _ in range(NUM_CV_FOLDS)]
     for idx in range(total_samples):
         chrom = dataset.chrom_of(idx)
         f_id = get_chrom_fold(chrom)
         fold_indices[f_id].append(idx)
 
-    # 2. 划分当前迭代的角色 Fold
     test_idx = test_fold % NUM_CV_FOLDS
     val_idx = (test_fold + 1) % NUM_CV_FOLDS
     train_fold_ids = [f for f in range(NUM_CV_FOLDS) if f != test_idx and f != val_idx]
@@ -250,7 +246,6 @@ def build_chromosome_cv_loaders(
     for f in train_fold_ids:
         train_indices.extend(fold_indices[f])
 
-    # 乱序打乱训练集样本索引
     rng = np.random.default_rng(seed + test_fold)
     rng.shuffle(train_indices)
 
@@ -258,7 +253,6 @@ def build_chromosome_cv_loaders(
     val_sub = Subset(dataset, val_indices)
     test_sub = Subset(dataset, test_indices)
 
-    # 3. 训练集类别平衡采样 (WeightedRandomSampler)
     sampler = None
     if balanced:
         labels = subset_labels(dataset, train_sub)
@@ -308,7 +302,7 @@ def build_train_val_loaders(
     ecc_path=None,
     other_path=None,
 ):
-    """经典随机划分 DataLoader 构建函数 (保留向后兼容性)"""
+    """Build randomly split train/validation DataLoaders (legacy split mode)."""
     dataset = CombinedMicroDNADataset(ecc_path, other_path)
     total = len(dataset)
     val_n = int(round(total * val_split))
@@ -347,7 +341,7 @@ def build_full_loader(
     ecc_path=None,
     other_path=None,
 ):
-    """构建全量数据加载器 (无打乱，用于全景推断与测试)"""
+    """Build an unshuffled DataLoader over the full dataset for evaluation."""
     dataset = CombinedMicroDNADataset(ecc_path, other_path)
     g = torch.Generator().manual_seed(RANDOM_SEED)
     loader = DataLoader(

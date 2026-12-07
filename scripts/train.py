@@ -1,6 +1,7 @@
-"""
-scripts/train.py - 模型训练入口
+"""Train the ResNet-ConvSA classifier with balanced chromosome-grouped 5-fold CV and online HNM.
 
+Usage:
+  python scripts/train.py --cv --base-epochs 30 --hnm-rounds 1 --hnm-epochs 15 --layer-size 8 --balanced
 """
 import argparse
 import random
@@ -69,7 +70,7 @@ def set_seed(seed: int):
 
 
 def evaluate(model, loader, criterion, device, flooding_b: float = 0.0) -> Dict:
-    """在 DataLoader 上执行严谨评估，返回各项量化指标"""
+    """Evaluate classification metrics and loss on `loader`."""
     model.eval()
     total_loss, n_batches, n_samples = 0.0, 0, 0
     all_probs, all_labels, all_preds = [], [], []
@@ -137,12 +138,11 @@ def train_single_fold(
     other_fa: Path,
     is_cv_mode: bool = False,
 ) -> Dict:
-    """训练单个 Fold 的完整周期 (Base + HNM + 独立测试集评估)"""
+    """Train a single CV fold (base stage + HNM stages) and evaluate its held-out test fold."""
     fold_num = fold_idx + 1
     fold_prefix = f"fold{fold_num}_" if is_cv_mode else ""
     writer = SummaryWriter(log_dir=str(out_dir / f"logs_fold{fold_num}"))
 
-    # 1. 建立基于染色体隔离的数据加载器
     train_loader, val_loader, test_loader, full_ds, train_sub, val_sub, test_sub = build_chromosome_cv_loaders(
         test_fold=fold_idx,
         batch_size=args.batch_size,
@@ -164,7 +164,6 @@ def train_single_fold(
     total_stages = args.hnm_rounds + 1
     best_ckpt_path = out_dir / f"{fold_prefix}best_model.pth"
 
-    # 2. 阶段训练循环 (Base -> 多轮 HNM)
     for stage in range(total_stages):
         is_hnm_stage = (stage > 0)
         epochs_for_stage = args.hnm_epochs if is_hnm_stage else args.base_epochs
@@ -178,7 +177,7 @@ def train_single_fold(
                 ckpt = torch.load(best_ckpt_path, map_location=device, weights_only=False)
                 model.load_state_dict(ckpt['state_dict'])
 
-            # 约束 HNM 仅在当前 Train 染色体上挖掘
+            # Restrict hard negative mining strictly to the active training chromosomes
             train_loader, train_sub = perform_hnm(
                 model=model,
                 full_dataset=full_ds,
@@ -228,7 +227,6 @@ def train_single_fold(
             if scheduler is not None:
                 scheduler.step()
 
-            # 验证集评估
             vm = evaluate(model, val_loader, criterion, device, flooding_b=0.0)
             cur_lr = optimizer.param_groups[0]['lr']
             logger.info(
@@ -237,7 +235,7 @@ def train_single_fold(
                 f"Val Loss={vm['loss']:.4f} Acc={vm['acc']:.4f} AUC={vm['auc']:.4f} F1={vm['f1']:.4f}"
             )
 
-            # 以验证集 AUC (若未分化则退化为 ACC) 选拔最优模型
+            # Select best checkpoint by validation ROC-AUC (falling back to accuracy)
             val_score = vm['auc'] if vm['auc'] > 0 else vm['acc']
             if val_score > best_val_score:
                 best_val_score = val_score
@@ -259,7 +257,7 @@ def train_single_fold(
 
     writer.close()
 
-    # 3. 最终评测: 加载该 Fold 验证集最优权重，评估完全独立的 Held-out Test Fold
+    # Final evaluation on held-out test chromosomes using best validation checkpoint
     logger.info(f"\n[Fold {fold_num}] Evaluating Held-out Test Set using Best Weights (from Epoch {best_epoch})...")
     ckpt = torch.load(best_ckpt_path, map_location=device, weights_only=False)
     model.load_state_dict(ckpt['state_dict'])
@@ -297,10 +295,10 @@ def main():
         description='Train MicroDNA classifier with Balanced Chromosome-grouped 5-Fold Cross-Validation',
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
-    p.add_argument('--cv', action='store_true', help="启用 5 折染色体交叉验证全流程")
-    p.add_argument('--fold', type=int, default=None, help="仅训练指定的单个染色体 Fold (1 到 5)")
+    p.add_argument('--cv', action='store_true', help="Run full 5-fold balanced chromosome cross-validation")
+    p.add_argument('--fold', type=int, default=None, help="Train only a specific chromosome fold (1 to 5)")
     p.add_argument('--split-mode', choices=['chromosome', 'random'], default='chromosome',
-                   help="数据集拆分模式: 'chromosome' (平衡染色体隔离，默认推荐) 或 'random' (经典随机打乱)")
+                   help="Dataset split mode: 'chromosome' (balanced chromosome isolation, default) or 'random'")
     
     p.add_argument('--base-epochs', type=int, default=DEFAULT_BASE_EPOCHS)
     p.add_argument('--batch-size', type=int, default=DEFAULT_BATCH_SIZE)
@@ -309,13 +307,12 @@ def main():
     p.add_argument('--step-size', type=int, default=DEFAULT_STEP_SIZE)
     p.add_argument('--gamma', type=float, default=DEFAULT_GAMMA)
     p.add_argument('--flooding-b', type=float, default=DEFAULT_FLOODING_B)
-    p.add_argument('--balanced', action='store_true', help="训练集启用类别加权平衡采样")
+    p.add_argument('--balanced', action='store_true', help="Enable class-balanced weighted random sampling")
     p.add_argument('--num-workers', type=int, default=NUM_WORKERS)
     p.add_argument('--seed', type=int, default=RANDOM_SEED)
     p.add_argument('--output-dir', type=str, default=None)
     p.add_argument('--layer-size', type=int, default=LAYER_SIZE)
 
-    # 困难负例挖掘参数
     p.add_argument('--hnm-rounds', type=int, default=DEFAULT_HNM_ROUNDS)
     p.add_argument('--hnm-epochs', type=int, default=DEFAULT_HNM_EPOCHS)
     p.add_argument('--hnm-threshold', type=float, default=DEFAULT_HNM_THRESHOLD)
@@ -337,9 +334,7 @@ def main():
     ecc_fa = Path(args.ecc_fa) if args.ecc_fa else PROCESSED_DATA_DIR / "eccDNA.fa"
     other_fa = Path(args.other_fa) if args.other_fa else PROCESSED_DATA_DIR / "otherDNA.fa"
 
-    # =========================================================================
-    # 模式 A: 平衡型染色体 5 折交叉验证模式 (--cv)
-    # =========================================================================
+    # Mode A: Balanced chromosome-grouped 5-fold cross-validation (--cv)
     if args.cv or (args.split_mode == 'chromosome' and args.fold is None and not args.output_dir):
         out_dir = Path(args.output_dir) if args.output_dir else CV_MODEL_DIR
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -355,7 +350,6 @@ def main():
             )
             all_fold_records.append(res)
 
-        # 汇总 5 折指标计算均值与标准差
         df_cv = pd.DataFrame(all_fold_records)
         metric_cols = ['test_acc', 'test_auc', 'test_recall', 'test_precision', 'test_f1', 'test_mcc']
         mean_series = df_cv[metric_cols].mean()
@@ -415,9 +409,7 @@ def main():
             'std_acc': float(std_series['test_acc']),
         }
 
-    # =========================================================================
-    # 模式 B: 运行单个指定的染色体 Fold (--fold 1..5)
-    # =========================================================================
+    # Mode B: Single chromosome fold (--fold 1..5)
     elif args.fold is not None:
         fold_idx = int(args.fold) - 1
         if not (0 <= fold_idx < NUM_CV_FOLDS):
@@ -432,9 +424,7 @@ def main():
         )
         return {'best_auc': res['test_auc'], 'best_acc': res['test_acc']}
 
-    # =========================================================================
-    # 模式 C: 经典随机划分模式 (--split-mode random)
-    # =========================================================================
+    # Mode C: Random train/val split (--split-mode random)
     else:
         out_dir = Path(args.output_dir) if args.output_dir else MODEL_DIR
         out_dir.mkdir(parents=True, exist_ok=True)

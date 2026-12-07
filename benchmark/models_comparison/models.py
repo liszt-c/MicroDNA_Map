@@ -1,13 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-benchmark/models_comparison/models.py
-
-包含论文 3.1 节用于对比测试的模型架构:
-1. ResNet50: 采用经典的“Half-Width”半宽配置，参数量约 6M，作为强有力的基线对比
-2. ResNetNoAttention: 剔除了 Conv-SA 的基础模型 (Ablation)
-3. TransformerClassifier: 采用 embed_dim=256, depth=8，参数量约 6.3M，与 ResNet50 基线对齐
-"""
+"""Comparative baseline architectures for Section 3.1 (ResNet50, ResNetNoAttention, Transformer)."""
 
 import torch
 import torch.nn as nn
@@ -15,7 +8,7 @@ import torch.nn.functional as F
 
 from src.model import BasicBlock
 
-# --- 1. ResNet50 (Half-Width版，参数量约 6M) ---
+# 1. Half-width ResNet50
 class Bottleneck(nn.Module):
     def __init__(self, In_channel, Med_channel, Out_channel, downsample=False):
         super(Bottleneck, self).__init__()
@@ -50,8 +43,7 @@ class Bottleneck(nn.Module):
 class ResNet50(nn.Module):
     def __init__(self, in_channels=4, classes=2):
         super(ResNet50, self).__init__()
-        # Half-Width ResNet50配置: 通道减半，但保留完整 50 层深度。
-        # 既保证了强大的特征提取能力，又将参数量控制在合理的 ~6M 级别。
+        # Half-width ResNet50 keeps full 50-layer depth with halved channel widths
         self.features = nn.Sequential(
             nn.Conv1d(in_channels, 32, kernel_size=7, stride=2, padding=3, bias=False),
             nn.BatchNorm1d(32),
@@ -91,7 +83,7 @@ class ResNet50(nn.Module):
         return x
 
 
-# --- 2. ResNet without Self-Attention (消融实验组) ---
+# 2. ConvSA-ablated ResNet baseline
 class ResNetNoAttention(nn.Module):
     def __init__(self, block=BasicBlock, num_blocks=(2, 2, 2), num_classes=2, layer_size=8):
         super(ResNetNoAttention, self).__init__()
@@ -101,11 +93,8 @@ class ResNetNoAttention(nn.Module):
             nn.Conv1d(4, layer_size, kernel_size=1, stride=1, padding=0, bias=False),
             nn.BatchNorm1d(layer_size),
             self._make_layer(block, layer_size, num_blocks[0], stride=1),
-            # 移除了 SelfAttention
             self._make_layer(block, layer_size * 2, num_blocks[1], stride=2),
-            # 移除了 SelfAttention
             self._make_layer(block, layer_size * 4, num_blocks[2], stride=2),
-            # 移除了 SelfAttention
             nn.AvgPool1d(kernel_size=5)
         )
 
@@ -137,7 +126,7 @@ class ResNetNoAttention(nn.Module):
         return out
 
 
-# --- 3. Transformer ---
+# 3. Transformer baseline
 class TransformerBlock(nn.Module):
     def __init__(self, embed_dim, heads, dropout):
         super(TransformerBlock, self).__init__()
@@ -166,7 +155,6 @@ class TransformerBlock(nn.Module):
         return out
 
 class TransformerClassifier(nn.Module):
-    # 提升容量至强基线: embed=256, depth=8, heads=8。总参数量约 6.3M，对齐 ResNet50
     def __init__(self, num_tokens=4, num_classes=2, embedding_dim=256, 
                  transformer_depth=8, heads=8, dropout=0.3):
         super(TransformerClassifier, self).__init__()
@@ -178,15 +166,14 @@ class TransformerClassifier(nn.Module):
         self.fc = nn.Linear(embedding_dim, num_classes)
 
     def forward(self, x):
-        # 兼容最新 DataLoader 的 One-hot float 张量 (B, 4, L)
-        # 将其无损转换为 Token 索引序列 (B, L)
+        # Convert one-hot float tensor (B, 4, L) to nucleotide token indices (B, L)
         if x.dim() == 3 and x.size(1) == 4:
             x = torch.argmax(x, dim=1)
             
         x = self.token_embedding(x)
-        x = x.transpose(0, 1)  # PyTorch MHA 期望形状: (Seq_len, Batch, Embed_dim)
+        x = x.transpose(0, 1)  # PyTorch MHA expects (Seq_len, Batch, Embed_dim)
         x = self.transformer_blocks(x)
-        x = x.transpose(0, 1)  # 还原回 (Batch, Seq_len, Embed_dim)
+        x = x.transpose(0, 1)  # Restore (Batch, Seq_len, Embed_dim)
         x = self.pooling(x.transpose(1, 2))
         x = x.squeeze(-1)
         x = self.fc(x)

@@ -4,14 +4,16 @@
 run_circlemmap.py
 =================
 
-封装 Circle-Map 检测流程。
-流程：
-1. BWA 比对
-2. 生成 qname 和坐标排序的 BAM
+Wrapper for the Circle-Map eccDNA detection pipeline:
+1. BWA alignment
+2. Generation of query-name-sorted and coordinate-sorted BAMs
 3. Circle-Map ReadExtractor
-4. 候选 BAM 排序并索引
+4. Candidate BAM coordinate sorting and indexing
 5. Circle-Map Realign
-6. 解析输出为标准 BED
+6. Conversion to standardized BED output
+
+Usage:
+    python benchmark/detect/run_circlemmap.py --r1 sample_R1.fastq --r2 sample_R2.fastq --reference refs/hg19.fa --output_dir results/circlemmap
 """
 
 from __future__ import annotations
@@ -37,7 +39,7 @@ logger = logging.getLogger(__name__)
 def check_tool(tool: str) -> Optional[str]:
     path = shutil.which(tool)
     if path is None:
-        logger.error(f"未找到工具: {tool}")
+        logger.error(f"Executable not found: {tool}")
     return path
 
 
@@ -50,7 +52,7 @@ def find_circle_map() -> Optional[str]:
 
 
 def run_command(cmd: str, description: str, cwd: Optional[Path] = None) -> int:
-    logger.info(f"执行: {cmd}")
+    logger.info(f"Executing: {cmd}")
     result = subprocess.run(
         f"set -o pipefail; {cmd}",
         shell=True,
@@ -60,82 +62,82 @@ def run_command(cmd: str, description: str, cwd: Optional[Path] = None) -> int:
         cwd=str(cwd) if cwd else None,
     )
     if result.returncode != 0:
-        logger.error(f"{description} 失败: {result.stderr}")
+        logger.error(f"{description} failed: {result.stderr}")
     else:
-        logger.info(f"{description} 完成")
+        logger.info(f"{description} completed")
     return result.returncode
 
 
 def check_bwa_index(reference: Path) -> bool:
-    """检查 BWA 索引文件是否齐全。"""
+    """Check whether all BWA index files exist."""
     index_exts = [".amb", ".ann", ".bwt", ".pac", ".sa"]
     return all(Path(str(reference) + ext).exists() for ext in index_exts)
 
 
 def build_bwa_index(reference: Path) -> None:
-    """若 BWA 索引缺失则构建。"""
+    """Build BWA index if missing."""
     if check_bwa_index(reference):
-        logger.info(f"BWA 索引已存在: {reference}")
+        logger.info(f"BWA index already exists: {reference}")
         return
-    logger.info(f"正在创建 BWA 索引: {reference}")
+    logger.info(f"Creating BWA index: {reference}")
     cmd = f"bwa index {reference}"
-    if run_command(cmd, "创建 BWA 索引") != 0:
-        raise RuntimeError("BWA 索引创建失败")
+    if run_command(cmd, "Build BWA index") != 0:
+        raise RuntimeError("Failed to build BWA index")
 
 
 def align_reads(r1: Path, r2: Path, reference: Path, output_dir: Path, threads: int) -> tuple[Path, Path]:
     """
-    使用 BWA 比对，并生成两个 BAM：
-    - aligned.qname.bam: 按 reads name 排序（供 ReadExtractor 使用）
-    - aligned.sorted.bam: 按坐标排序并建立索引（供 Realign 使用）
-    返回 (qname_bam, sorted_bam)
+    Align reads with BWA and generate two BAM files:
+    - aligned.qname.bam: sorted by read name (for ReadExtractor)
+    - aligned.sorted.bam: coordinate-sorted and indexed (for Realign)
+    Returns (qname_bam, sorted_bam).
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     sorted_bam = output_dir / "aligned.sorted.bam"
     qname_bam = output_dir / "aligned.qname.bam"
 
     if not check_tool("bwa") or not check_tool("samtools"):
-        raise RuntimeError("需要 bwa 和 samtools")
+        raise RuntimeError("bwa and samtools are required")
 
     build_bwa_index(reference)
 
-    # 比对并直接排序（坐标排序）
+    # Align and coordinate-sort
     cmd = f"bwa mem -t {threads} {reference} {r1} {r2} | samtools sort -@{threads} -o {sorted_bam}"
-    if run_command(cmd, "比对并坐标排序") != 0:
-        raise RuntimeError("比对失败")
+    if run_command(cmd, "Alignment and coordinate sorting") != 0:
+        raise RuntimeError("Alignment failed")
 
-    # 生成 qname 排序的 BAM
+    # Generate query-name-sorted BAM
     cmd_qname = f"samtools sort -n -@{threads} -o {qname_bam} {sorted_bam}"
-    if run_command(cmd_qname, "生成 qname 排序 BAM") != 0:
-        raise RuntimeError("qname 排序失败")
+    if run_command(cmd_qname, "Query-name BAM sorting") != 0:
+        raise RuntimeError("Query-name sorting failed")
 
-    # 对坐标排序 BAM 建立索引
-    if run_command(f"samtools index {sorted_bam}", "建立坐标排序 BAM 索引") != 0:
-        raise RuntimeError("坐标排序 BAM 索引失败")
+    # Index coordinate-sorted BAM
+    if run_command(f"samtools index {sorted_bam}", "Index coordinate-sorted BAM") != 0:
+        raise RuntimeError("Failed to index coordinate-sorted BAM")
 
     return qname_bam, sorted_bam
 
 
 def run_circle_map_readextractor(qname_bam: Path, output_dir: Path, circle_map_path: str) -> Path:
-    """运行 Circle-Map ReadExtractor 提取候选环状 reads。"""
+    """Run Circle-Map ReadExtractor to extract circular read candidates."""
     candidates_bam = output_dir / "circular_read_candidates.bam"
-    # Circle-Map ReadExtractor 内部会拼接当前工作目录，必须使用相对路径并切换到输出目录
+    # Circle-Map ReadExtractor joins relative paths to CWD; pass relative filenames and run inside output_dir
     qname_rel = qname_bam.name
     candidates_rel = candidates_bam.name
     cmd = f"{circle_map_path} ReadExtractor -i {qname_rel} -o {candidates_rel}"
     if run_command(cmd, "Circle-Map ReadExtractor", cwd=output_dir) != 0:
-        raise RuntimeError("Circle-Map ReadExtractor 失败")
+        raise RuntimeError("Circle-Map ReadExtractor failed")
     return candidates_bam
 
 
 def sort_and_index_bam(input_bam: Path, output_dir: Path, threads: int) -> Path:
-    """对候选 BAM 按坐标排序并建立索引，返回排序后的 BAM 路径。"""
+    """Coordinate-sort and index the candidate BAM, returning the sorted BAM path."""
     sorted_bam = output_dir / (input_bam.stem + ".sorted.bam")
     cmd = f"samtools sort -@{threads} -o {sorted_bam} {input_bam}"
-    if run_command(cmd, "候选 BAM 坐标排序") != 0:
-        raise RuntimeError("候选 BAM 排序失败")
-    if run_command(f"samtools index {sorted_bam}", "候选 BAM 建立索引") != 0:
-        raise RuntimeError("候选 BAM 索引失败")
+    if run_command(cmd, "Sort candidate BAM") != 0:
+        raise RuntimeError("Failed to sort candidate BAM")
+    if run_command(f"samtools index {sorted_bam}", "Index candidate BAM") != 0:
+        raise RuntimeError("Failed to index candidate BAM")
     return sorted_bam
 
 
@@ -148,20 +150,20 @@ def run_circle_map_realign(
     circle_map_path: str,
     threads: int,
 ) -> Path:
-    """运行 Circle-Map Realign 检测环状 DNA。"""
+    """Run Circle-Map Realign to detect circular DNA."""
     raw_output = output_dir / "circlemap_raw.bed"
 
-    # 计算相对于 output_dir 的路径，避免 Circle-Map 内部拼接错误
+    # Compute paths relative to output_dir to avoid path concatenation issues in Circle-Map
     rel_candidates = candidates_sorted_bam.relative_to(output_dir)
     rel_qname = qname_bam.relative_to(output_dir)
     rel_sorted = sorted_bam.relative_to(output_dir)
 
-    # reference 转换为绝对路径后再计算相对路径
+    # Resolve reference to absolute path before computing relative path
     reference_abs = reference.resolve()
     try:
         rel_reference = reference_abs.relative_to(output_dir)
     except ValueError:
-        # 如果不在 output_dir 下，使用相对路径（可能包含 ..）
+        # Use relative path (possibly with ..) when outside output_dir
         rel_reference = os.path.relpath(reference_abs, output_dir)
 
     raw_output_rel = "circlemap_raw.bed"
@@ -176,17 +178,17 @@ def run_circle_map_realign(
         f"-o {raw_output_rel}"
     )
     if run_command(cmd, "Circle-Map Realign", cwd=output_dir) != 0:
-        raise RuntimeError("Circle-Map Realign 失败")
+        raise RuntimeError("Circle-Map Realign failed")
     return raw_output
 
 
 def parse_circle_map_output(raw_output: Path, output_dir: Path) -> Path:
-    """将 Circle-Map 原始输出转换为标准 BED。"""
+    """Convert raw Circle-Map output into standard BED format."""
     standard_bed = output_dir / "detected_microdna.bed"
 
     if not raw_output.exists():
-        # 未检测到环状 DNA，创建空文件
-        logger.warning(f"Circle-Map 未生成输出文件: {raw_output}，可能未检测到环状 DNA")
+        # No circular DNA detected; create an empty BED file
+        logger.warning(f"Circle-Map did not generate output file {raw_output}; no circular DNA may have been detected")
         standard_bed.touch()
         return standard_bed
 
@@ -207,25 +209,25 @@ def parse_circle_map_output(raw_output: Path, output_dir: Path) -> Path:
             name = f"circle_{count}"
             fout.write(f"{chrom}\t{start}\t{end}\t{name}\t{score}\n")
             count += 1
-    logger.info(f"标准化 BED 写入 {standard_bed}，共 {count} 条记录")
+    logger.info(f"Standardized BED written to {standard_bed} ({count} records)")
     return standard_bed
 
 
 def run_circlemmap(r1: Path, r2: Path, reference: Path, output_dir: Path, threads: int) -> Path:
-    # 1. BWA 比对，生成 qname 和 sorted BAM
+    # 1. Align reads with BWA and generate qname- and coordinate-sorted BAMs
     qname_bam, sorted_bam = align_reads(r1, r2, reference, output_dir, threads)
 
     circle_map_path = find_circle_map()
     if not circle_map_path:
-        raise RuntimeError("未找到 Circle-Map 可执行文件，请安装：conda install -c bioconda circle-map")
+        raise RuntimeError("Circle-Map executable not found; install via: conda install -c bioconda circle-map")
 
-    # 2. ReadExtractor（需要切换到输出目录并使用相对路径）
+    # 2. ReadExtractor (switch into output_dir and pass relative filenames)
     candidates_bam = run_circle_map_readextractor(qname_bam, output_dir, circle_map_path)
 
-    # 3. 候选 BAM 排序和索引
+    # 3. Sort and index candidate BAM
     candidates_sorted_bam = sort_and_index_bam(candidates_bam, output_dir, threads)
 
-    # 4. Realign（同样在输出目录下使用相对路径）
+    # 4. Realign (likewise using relative paths under output_dir)
     raw_bed = run_circle_map_realign(
         candidates_sorted_bam,
         qname_bam,
@@ -236,13 +238,13 @@ def run_circlemmap(r1: Path, r2: Path, reference: Path, output_dir: Path, thread
         threads,
     )
 
-    # 5. 解析输出
+    # 5. Parse output
     standard_bed = parse_circle_map_output(raw_bed, output_dir)
     return standard_bed
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="运行 Circle-Map")
+    parser = argparse.ArgumentParser(description="Run Circle-Map eccDNA detection")
     parser.add_argument("--r1", required=True, type=Path)
     parser.add_argument("--r2", required=True, type=Path)
     parser.add_argument("--reference", required=True, type=Path)
@@ -251,15 +253,15 @@ def main() -> None:
     args = parser.parse_args()
 
     if not args.r1.exists() or not args.r2.exists():
-        print("[ERROR] FASTQ 文件不存在", file=sys.stderr)
+        print("[ERROR] FASTQ file not found", file=sys.stderr)
         sys.exit(1)
     if not args.reference.exists():
-        print("[ERROR] 参考基因组不存在", file=sys.stderr)
+        print("[ERROR] Reference genome not found", file=sys.stderr)
         sys.exit(1)
 
     try:
         bed = run_circlemmap(args.r1, args.r2, args.reference, args.output_dir, args.threads)
-        print(f"[INFO] 检测完成，BED: {bed}")
+        print(f"[INFO] Detection completed, BED: {bed}")
     except Exception as e:
         print(f"[ERROR] {e}", file=sys.stderr)
         sys.exit(1)

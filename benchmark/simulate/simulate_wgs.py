@@ -4,8 +4,11 @@
 simulate_wgs.py
 ===============
 
-模拟标准 WGS 测序数据，包含背景 reads 和 spike-in microDNA reads。
-支持多线程并行生成不同拷贝数。
+Simulate standard paired-end WGS sequencing data containing genomic background
+reads and spike-in microDNA reads across multiple copy-number levels in parallel.
+
+Usage:
+    python benchmark/simulate/simulate_wgs.py --genome_path refs/hg19.fa --copy_numbers 1,5,10,50
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ QUALITY_CHAR = "I"
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="模拟 WGS 数据")
+    parser = argparse.ArgumentParser(description="Simulate WGS paired-end sequencing data")
     parser.add_argument("--genome_path", required=True, type=str)
     parser.add_argument("--truth_bed", type=str, default=str(DEFAULT_TRUTH_BED))
     parser.add_argument("--copy_numbers", type=str, default=DEFAULT_COPY_NUMBERS)
@@ -51,7 +54,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--background_region", type=str, default=None)
     parser.add_argument("--max_microdna", type=int, default=None)
     parser.add_argument("--threads", type=int, default=DEFAULT_THREADS,
-                        help="并行生成拷贝数的线程数（默认: 8）")
+                        help="Number of worker processes across copy numbers (default: 8)")
     return parser.parse_args()
 
 
@@ -198,8 +201,8 @@ def generate_one_copy(
     background_region: Optional[str],
     max_microdna: Optional[int],
 ) -> None:
-    """为单个拷贝数生成 WGS FASTQ（在独立进程中执行）。"""
-    # 打开参考基因组
+    """Generate WGS FASTQ files for a single copy number (runs in a worker process)."""
+    # Open reference genome
     fasta = pysam.FastaFile(str(genome_path))
     try:
         microdnas = parse_truth_bed(truth_bed_path, max_microdna)
@@ -245,7 +248,7 @@ def generate_one_copy(
                 fasta, microdnas, copy_number, read_length,
                 insert_mean, insert_std, spike_rng, r1_f, r2_f
             )
-        print(f"[INFO] 拷贝数 {copy_number} 完成：背景 {bg_pairs} 对，spike-in {spike_pairs} 对")
+        print(f"[INFO] Copy number {copy_number} completed: {bg_pairs} background pairs, {spike_pairs} spike-in pairs")
     finally:
         fasta.close()
 
@@ -254,7 +257,7 @@ def main() -> None:
     args = parse_args()
     copy_numbers = parse_copy_numbers(args.copy_numbers)
     if not copy_numbers:
-        print("[ERROR] 未提供拷贝数", file=sys.stderr)
+        print("[ERROR] No copy numbers provided", file=sys.stderr)
         sys.exit(1)
 
     output_dir = Path(args.output_dir)
@@ -262,22 +265,22 @@ def main() -> None:
 
     genome_path = Path(args.genome_path)
     if not genome_path.exists():
-        print(f"[ERROR] 参考基因组不存在: {genome_path}", file=sys.stderr)
+        print(f"[ERROR] Reference genome does not exist: {genome_path}", file=sys.stderr)
         sys.exit(1)
 
-    # 确保参考基因组有 faidx 索引（主进程执行）
+    # Ensure faidx index exists on reference genome (executed in main process)
     if not (genome_path.parent / (genome_path.name + ".fai")).exists():
-        print("[INFO] 建立参考基因组 faidx 索引...")
+        print("[INFO] Building reference genome faidx index...")
         subprocess.run(["samtools", "faidx", str(genome_path)], check=True)
 
     truth_bed_path = Path(args.truth_bed)
     if not truth_bed_path.exists():
-        print(f"[ERROR] truth BED 不存在: {truth_bed_path}", file=sys.stderr)
+        print(f"[ERROR] Truth BED does not exist: {truth_bed_path}", file=sys.stderr)
         sys.exit(1)
 
-    print(f"[INFO] 拷贝数: {copy_numbers}")
+    print(f"[INFO] Copy numbers: {copy_numbers}")
 
-    # 并行生成不同拷贝数
+    # Generate copy numbers in parallel
     max_workers = min(args.threads, len(copy_numbers))
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
         futures = []
@@ -299,7 +302,7 @@ def main() -> None:
             )
             futures.append(future)
         for future in as_completed(futures):
-            future.result()  # 可捕获异常
+            future.result()  # Propagate worker exceptions
 
 
 if __name__ == "__main__":

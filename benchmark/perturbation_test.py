@@ -1,28 +1,9 @@
 #!/usr/bin/env python3
-"""
-benchmark/perturbation_test.py - 模型特征依赖性验证 (扰动测试)
+"""Evaluate sequence motif dependency via GC-preserved shuffling and in silico mutagenesis.
 
-  - Task 'infer': 加载模型权重，提取高分序列进行打乱和饱和突变推断，保存统计结果至 CSV。
-  - Task 'plot': 读取已生成的 CSV 文件，绘制小提琴图(Violin Plot)和热图(Heatmap)。
-  - Task 'all': 顺序执行上述两步。
-
-使用示例:
-  # 一次性执行推断与制图
-  python benchmark/perturbation_test.py \
-      --task all \
-      --model models/best_model.pth \
-      --input data/processed/eccDNA.fa
-
-  # 分离执行 - 阶段1：仅推断并保存 CSV
-  python benchmark/perturbation_test.py \
-      --task infer \
-      --model models/best_model.pth \
-      --input data/processed/eccDNA.fa
-
-  # 分离执行 - 阶段2：仅读取 CSV 绘图 (无需加载模型)
-  python benchmark/perturbation_test.py \
-      --task plot \
-      --output-dir benchmark/results
+Usage:
+  python benchmark/perturbation_test.py --task all --model models/best_model.pth --input data/processed/eccDNA.fa
+  python benchmark/perturbation_test.py --task plot --output-dir benchmark/results/perturbation
 """
 import argparse
 import random
@@ -38,7 +19,7 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from tqdm import tqdm
 
-# 确保能导入项目源码
+# Ensure project root is on sys.path for direct script execution
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 from config import MODEL_DIR, DEFAULT_BATCH_SIZE, SEQUENCE_LENGTH
@@ -68,18 +49,18 @@ def load_model_weights(model_path: Path, device):
 
 
 def shuffle_sequence(seq: str) -> str:
-    """保持碱基组分完全不变，随机打乱序列顺序"""
+    """Randomly permute nucleotide order while preserving exact base composition."""
     seq_list = list(seq)
     random.shuffle(seq_list)
     return "".join(seq_list)
 
 
 # =====================================================================
-# Task: INFER (生成 CSV)
+# Task: INFER (generate CSV)
 # =====================================================================
 
 def infer_shuffling_test(model, fasta_path: Path, device, limit_n: int, output_csv: Path):
-    """同组分序列打乱实验: 推断并保存 CSV"""
+    """Run GC-preserved sequence shuffling inference and export results to CSV."""
     logger.info("Starting GC-Preserved Shuffling Inference...")
     
     seqs = []
@@ -124,7 +105,7 @@ def infer_shuffling_test(model, fasta_path: Path, device, limit_n: int, output_c
 
 
 def infer_mutagenesis_test(model, fasta_path: Path, device, limit_n: int, output_csv: Path):
-    """在硅单碱基饱和突变实验: 推断并保存 CSV"""
+    """Run single-nucleotide in silico saturation mutagenesis and export results to CSV."""
     logger.info("Starting In Silico Saturation Mutagenesis Inference...")
     
     seqs = []
@@ -190,11 +171,11 @@ def infer_mutagenesis_test(model, fasta_path: Path, device, limit_n: int, output
 
 
 # =====================================================================
-# Task: PLOT (读取 CSV 绘图)
+# Task: PLOT (read CSV and generate plots)
 # =====================================================================
 
 def plot_shuffling_test(csv_path: Path, output_pdf: Path):
-    """读取 Shuffling CSV 并绘制小提琴图"""
+    """Render a violin plot from the GC-preserved shuffling CSV."""
     if not csv_path.exists():
         logger.error(f"Cannot plot: {csv_path} does not exist.")
         return
@@ -204,7 +185,6 @@ def plot_shuffling_test(csv_path: Path, output_pdf: Path):
     orig_probs = df['Original_Prob'].values
     shuf_probs = df['Shuffled_Prob'].values
 
-    # 统计数据记录
     drop_ratio = (orig_probs > 0.5).sum() / max(len(orig_probs), 1)
     shuf_ratio = (shuf_probs > 0.5).sum() / max(len(shuf_probs), 1)
     logger.info(f"[Statistics] Original positive rate: {drop_ratio:.2%}, Shuffled positive rate: {shuf_ratio:.2%}")
@@ -229,7 +209,7 @@ def plot_shuffling_test(csv_path: Path, output_pdf: Path):
 
 
 def plot_mutagenesis_test(csv_path: Path, output_pdf: Path):
-    """读取 Mutagenesis CSV 并绘制热图"""
+    """Render a 4x4 substitution effect heatmap from the mutagenesis CSV."""
     if not csv_path.exists():
         logger.error(f"Cannot plot: {csv_path} does not exist.")
         return
@@ -237,7 +217,6 @@ def plot_mutagenesis_test(csv_path: Path, output_pdf: Path):
     logger.info("Generating Saturation Mutagenesis Heatmap...")
     df = pd.read_csv(csv_path)
     
-    # 构建 4x4 热图矩阵
     heatmap_data = np.zeros((4, 4))
     for i, orig in enumerate(BASES):
         for j, mut in enumerate(BASES):
@@ -249,7 +228,7 @@ def plot_mutagenesis_test(csv_path: Path, output_pdf: Path):
                 
     plt.figure(figsize=(7, 6))
     sns.heatmap(heatmap_data, xticklabels=BASES, yticklabels=BASES, annot=True, 
-                cmap="vlag", center=0, fmt=".4f", cbar_kws={'label': 'Mean $\Delta$ Probability'})
+                cmap="vlag", center=0, fmt=".4f", cbar_kws={'label': r'Mean $\Delta$ Probability'})
     plt.title("Effect of Single-Nucleotide Substitutions on Prediction", fontsize=13)
     plt.ylabel("Original Base", fontsize=12)
     plt.xlabel("Mutated Base", fontsize=12)
@@ -262,15 +241,13 @@ def plot_mutagenesis_test(csv_path: Path, output_pdf: Path):
 def main():
     p = argparse.ArgumentParser(description="MicroDNA Map Feature Dependency Benchmark")
     p.add_argument('--task', choices=['infer', 'plot', 'all'], default='all',
-                   help="选择执行模式: infer(生成CSV), plot(读取CSV绘图), all(完整执行)")
+                   help="Execution mode: 'infer' (export CSVs), 'plot' (render figures from CSVs), or 'all'")
     
-    # 推断必需参数
     p.add_argument('--model', type=Path, default=None, help="Path to best_model.pth (required for infer)")
     p.add_argument('--input', type=Path, default=None, help="Path to positive FASTA (e.g., eccDNA.fa) (required for infer)")
-    p.add_argument('--shuffling-n', type=int, default=5000, help="Number of sequences for shuffling test")
+    p.add_argument('--shuffling-n', type=int, default=20000, help="Number of sequences for shuffling test")
     p.add_argument('--mutagenesis-n', type=int, default=500, help="Number of sequences for mutagenesis test")
     
-    # 统筹参数
     p.add_argument('--output-dir', type=Path, default=Path('benchmark/results'))
     args = p.parse_args()
 
@@ -282,7 +259,6 @@ def main():
     pdf_shuffling = args.output_dir / "shuffling_test_violin.pdf"
     pdf_mutagenesis = args.output_dir / "mutagenesis_heatmap.pdf"
 
-    # ---- 阶段 1: 推断 (Infer) ----
     if args.task in ['infer', 'all']:
         if not args.model or not args.input:
             logger.error("Task 'infer' requires both --model and --input arguments.")
@@ -292,7 +268,6 @@ def main():
         infer_shuffling_test(model, args.input, device, args.shuffling_n, csv_shuffling)
         infer_mutagenesis_test(model, args.input, device, args.mutagenesis_n, csv_mutagenesis)
 
-    # ---- 阶段 2: 绘图 (Plot) ----
     if args.task in ['plot', 'all']:
         plot_shuffling_test(csv_shuffling, pdf_shuffling)
         plot_mutagenesis_test(csv_mutagenesis, pdf_mutagenesis)

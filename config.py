@@ -1,22 +1,26 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Central configuration for MicroDNA Map paths, model hyperparameters,
+balanced chromosome-grouped 5-fold cross-validation splits, cascaded sliding-window
+parameters, MicroScan thresholds, and external bioinformatics binaries.
 """
-config.py - 全局配置中心 (支持染色体 5 折平衡划分与 BWA-MEM 统一架构)
-"""
+
 from pathlib import Path
 
-# 项目根目录
+# Project root directory
 PROJECT_ROOT = Path(__file__).resolve().parent
 
-# 数据目录
+# Sequence data directories
 DATA_DIR = PROJECT_ROOT / "data"
 RAW_DATA_DIR = DATA_DIR / "raw"
 PROCESSED_DATA_DIR = DATA_DIR / "processed"
 
-# 参考基因组
+# Reference genome and CNVkit baseline paths
 REFS_DIR = PROJECT_ROOT / "refs"
 HG19_FA = REFS_DIR / "hg19.fa"
 CNVKIT_REF_CNN = REFS_DIR / "cnvkit_ref.cnn"
 
-# 模型与结果目录
+# Checkpoints and output directories
 MODEL_DIR = PROJECT_ROOT / "models"
 CV_MODEL_DIR = MODEL_DIR / "cv"
 RESULTS_DIR = PROJECT_ROOT / "results"
@@ -25,7 +29,7 @@ METRICS_DIR = RESULTS_DIR / "metrics"
 CNVKIT_TEMP_DIR = RESULTS_DIR / "cnvkit_temp"
 MICRO_COVERAGE_TEMP_DIR = RESULTS_DIR / "micro_coverage_temp"
 
-# 确保目录存在 (exist_ok=True 在多进程下安全)
+# Ensure standard workspace directories exist (safe across concurrent processes)
 for _dir in [
     DATA_DIR,
     RAW_DATA_DIR,
@@ -41,60 +45,57 @@ for _dir in [
 ]:
     _dir.mkdir(parents=True, exist_ok=True)
 
-# 默认超参数
+# Default training hyperparameters
 DEFAULT_BATCH_SIZE = 256
 DEFAULT_LEARNING_RATE = 0.001
 DEFAULT_WEIGHT_DECAY = 1e-3
-DEFAULT_STEP_SIZE = 5            # 学习率衰减间隔 (epoch)
-DEFAULT_GAMMA = 0.6              # 学习率衰减率
-DEFAULT_FLOODING_B = 0.0001      # Flooding 正则化参数, 0 表示关闭
+DEFAULT_STEP_SIZE = 5            # LR scheduler decay interval (epochs)
+DEFAULT_GAMMA = 0.6              # LR scheduler multiplicative decay factor
+DEFAULT_FLOODING_B = 0.0001      # Flooding regularization level (0 disables)
 
-# ---- 困难负例挖掘 (HNM) 多阶段参数 ----
-DEFAULT_BASE_EPOCHS = 30         # 基础训练阶段的 Epoch 数
-DEFAULT_HNM_ROUNDS = 1           # 困难负例挖掘的轮数 (0表示不进行挖掘)
-DEFAULT_HNM_EPOCHS = 20          # 每一轮 HNM 附加训练的 Epoch 数
-DEFAULT_HNM_THRESHOLD = 0.1      # 判断为困难负例的概率阈值
-DEFAULT_HNM_KEEP_EASY = 0.1      # 保留的简单负例比例 (防止灾难性遗忘)
+# Online hard negative mining (HNM) parameters
+DEFAULT_BASE_EPOCHS = 30         # Base training stage epochs
+DEFAULT_HNM_ROUNDS = 1           # Number of HNM resampling rounds (0 disables)
+DEFAULT_HNM_EPOCHS = 20          # Additional epochs per HNM round
+DEFAULT_HNM_THRESHOLD = 0.1      # Probability cutoff for flagging hard negatives
+DEFAULT_HNM_KEEP_EASY = 0.1      # Fraction of easy negatives retained to prevent forgetting
 
 SEQUENCE_LENGTH = 400
 NUM_CLASSES = 2
 RANDOM_SEED = 42
 NUM_WORKERS = 4
 
-# 模型结构参数 (消融实验可覆盖)
-LAYER_SIZE = 8                   # ResNet 基础通道数
+# ResNet-ConvSA architecture parameter (overridden in ablation studies)
+LAYER_SIZE = 8                   # Base channel width C0
 
-# =====================================================================
-# 平衡型染色体 5 折交叉验证分区方案 (覆盖人类全部 24 条染色体)
-# 综合考虑染色体碱基跨度与 microDNA 发生频率进行双目标装箱平衡
-# =====================================================================
+# Balanced chromosome-grouped 5-fold cross-validation splits (24 human chromosomes)
 NUM_CV_FOLDS = 5
 CHROM_FOLDS = [
-    ["chr1", "chr11", "chr18", "chr19"],                # Fold 1
-    ["chr2", "chr12", "chr17", "chr20"],                # Fold 2
-    ["chr3", "chr9", "chr16", "chr21", "chrY"],         # Fold 3
-    ["chr4", "chr7", "chr14", "chr15", "chr22"],        # Fold 4
-    ["chr5", "chr6", "chr8", "chr10", "chr13", "chrX"], # Fold 5
+    ["chr1", "chr11", "chr18", "chr19"],                 # Fold 1
+    ["chr2", "chr12", "chr17", "chr20"],                 # Fold 2
+    ["chr3", "chr9", "chr16", "chr21", "chrY"],          # Fold 3
+    ["chr4", "chr7", "chr14", "chr15", "chr22"],         # Fold 4
+    ["chr5", "chr6", "chr8", "chr10", "chr13", "chrX"],  # Fold 5
 ]
 
-# 滑动窗口推理参数
-SLIDE_STEP1 = 10        # 第一次滑动步长 (bp)
-SLIDE_WINDOW2 = 10      # 第二次滑动窗口大小 (窗口数)
-SLIDE_STEP2 = 3         # 第二次滑动步长 (窗口数)
+# Cascaded sliding-window discriminator parameters
+SLIDE_STEP1 = 10                 # Primary sliding-window step size (bp)
+SLIDE_WINDOW2 = 10               # Secondary smoothing window span (primary steps)
+SLIDE_STEP2 = 3                  # Secondary smoothing window stride (primary steps)
 
-# 微尺度局部覆盖度分析参数 (针对 microDNA 物理尺度设计)
-DEFAULT_MICRO_WINDOW_SIZE = 200      # 微窗口大小 (bp)
-DEFAULT_MICRO_STEP_SIZE = 100        # 步长 (bp), 默认 50% 重叠滑窗
-DEFAULT_MICRO_FOLD_CHANGE = 1.3      # 局部富集判定倍数
-DEFAULT_MICRO_EXEMPT_FOLD_CHANGE = 1.8 # 强单窗口高置信度直接激活豁免门
-DEFAULT_MICRO_RELAX_RATIO = 0.5      # 相邻窗口弛豫阈值比率
-DEFAULT_MICRO_MIN_LEN = 150          # 单分子长度下限 (bp)
-DEFAULT_MICRO_MAX_LEN = 1000         # 单分子长度典型上限 (bp)
-DEFAULT_MICRO_CLUSTER_MAX_LEN = 5000 # 宽富集簇 (Cluster) 容忍上限 (bp)
-DEFAULT_MICRO_LOCAL_BASELINE_WINDOW = 20000 # 局部滑动基线平滑尺度 (bp)
-DEFAULT_MICRO_GC_CORRECTION = True   # 是否开启经验分箱 GC 偏好性校正
+# Micro-scale read-depth pre-scanning parameters (MicroScan)
+DEFAULT_MICRO_WINDOW_SIZE = 200              # Micro-window span (bp)
+DEFAULT_MICRO_STEP_SIZE = 100                # Micro-window step size (bp; 50% overlap)
+DEFAULT_MICRO_FOLD_CHANGE = 1.15             # Primary fold-change enrichment threshold
+DEFAULT_MICRO_EXEMPT_FOLD_CHANGE = 1.5       # High-confidence single-window exemption threshold
+DEFAULT_MICRO_RELAX_RATIO = 0.5              # Adjacent-window relaxation ratio
+DEFAULT_MICRO_MIN_LEN = 150                  # Minimum candidate interval length (bp)
+DEFAULT_MICRO_MAX_LEN = 1000                 # Maximum aligned read span (bp)
+DEFAULT_MICRO_CLUSTER_MAX_LEN = 5000         # Maximum stitched cluster span (bp)
+DEFAULT_MICRO_LOCAL_BASELINE_WINDOW = 20000  # Local rolling baseline window (bp)
+DEFAULT_MICRO_GC_CORRECTION = True           # Enable empirical GC-stratified normalization
 
-# 外部工具路径
+# External bioinformatics tool commands
 BWA = "bwa"
 SAMTOOLS = "samtools"
 CNVKIT = "cnvkit.py"

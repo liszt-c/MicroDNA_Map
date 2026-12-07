@@ -1,6 +1,8 @@
-"""
-scripts/verify.py - 模型全量量化评估报告与混淆矩阵绘制
+"""Evaluate trained ResNet-ConvSA models on held-out CV folds or full datasets.
 
+Usage:
+  python scripts/verify.py --model models/cv/fold1_best_model.pth --fold 1
+  python scripts/verify.py --model models/cv --output-dir results/metrics/ensemble
 """
 import argparse
 import sys
@@ -108,8 +110,8 @@ def plot_metrics(y_true, y_prob, y_pred, cm, report_txt, threshold, auc_roc, pr_
 
 def main():
     p = argparse.ArgumentParser(description="Evaluate MicroDNA Map Model")
-    p.add_argument('--model', default=None, help="模型路径 (.pth 或包含 5 折权重的目录)")
-    p.add_argument('--fold', type=int, default=None, help="仅在指定 Fold 的独立测试染色体上评估 (1 到 5)")
+    p.add_argument('--model', default=None, help="Path to model checkpoint (.pth) or CV directory")
+    p.add_argument('--fold', type=int, default=None, help="Evaluate exclusively on the held-out test chromosomes of fold (1 to 5)")
     p.add_argument('--threshold', type=float, default=0.5)
     p.add_argument('--batch-size', type=int, default=DEFAULT_BATCH_SIZE)
     p.add_argument('--num-workers', type=int, default=NUM_WORKERS)
@@ -129,7 +131,6 @@ def main():
     ecc_fa = Path(args.ecc_fasta) if args.ecc_fasta else PROCESSED_DATA_DIR / "eccDNA.fa"
     other_fa = Path(args.other_fasta) if args.other_fasta else PROCESSED_DATA_DIR / "otherDNA.fa"
 
-    # 如果指定了 --fold，构建专属的 Held-out 测试集
     if args.fold is not None:
         fold_idx = int(args.fold) - 1
         logger.info(f"Evaluating exclusively on Held-out Fold {args.fold} Test Chromosomes: {CHROM_FOLDS[fold_idx]}...")

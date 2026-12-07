@@ -4,14 +4,17 @@
 plot_all.py
 ===========
 
-整合所有基准测试可视化绘图函数，包括：
-  - LOD 曲线
-  - ROC/PR 曲线
-  - 性能对比柱状图
-  - 边界误差箱线图
-  - 概率 KDE 分布
+Unified benchmark visualization module covering:
+  - LOD curves
+  - ROC/PR curves
+  - Method comparison bar charts
+  - Boundary error boxplots
+  - Probability KDE distributions
 
-每个绘图功能封装为一个函数，可通过命令行参数选择调用。
+Each plotting routine is exposed as a CLI-selectable mode.
+
+Usage:
+    python benchmark/visualize/plot_all.py --plot comparison --microdna_metrics results/eval/summary_metrics.tsv --output_dir results/plots
 """
 
 from __future__ import annotations
@@ -23,29 +26,29 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import matplotlib
-matplotlib.use("Agg")  # 非交互后端
+matplotlib.use("Agg")  # Non-interactive backend
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-# 设置全局样式
+# Global plot styling
 plt.rcParams["font.family"] = "Arial"
 plt.rcParams["font.size"] = 12
 
-# 增加第四个条件，调整配色方案
+# Color palette for four benchmark conditions
 COLORS = {
-    "MicroDNA Map (WGS)": "#E63946",            # 红色
-    "MicroDNA Map (Circle-seq)": "#F4A261",     # 橙色
-    "Circle-Map (Circle-seq)": "#457B9D",       # 深蓝
-    "Circle-Map (WGS)": "#A8DADC",              # 浅蓝
+    "MicroDNA Map (WGS)": "#E63946",            # Red
+    "MicroDNA Map (Circle-seq)": "#F4A261",     # Orange
+    "Circle-Map (Circle-seq)": "#457B9D",       # Dark blue
+    "Circle-Map (WGS)": "#A8DADC",              # Light blue
 }
 
-# 默认 LOD 阈值
+# Default LOD recall threshold
 DEFAULT_LOD_THRESHOLD = 0.8
 
 
 # -----------------------------------------------------------------------------
-# 辅助函数
+# Helper functions
 # -----------------------------------------------------------------------------
 
 def parse_summary_metrics(file_path: Path) -> Dict[int, Dict[str, float]]:
@@ -86,12 +89,12 @@ def save_figure(fig: plt.Figure, output_dir: Path, basename: str) -> None:
     fig.savefig(pdf_path, dpi=300, bbox_inches="tight")
     fig.savefig(png_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
-    print(f"[INFO] 已保存: {pdf_path}")
-    print(f"[INFO] 已保存: {png_path}")
+    print(f"[INFO] Saved: {pdf_path}")
+    print(f"[INFO] Saved: {png_path}")
 
 
 # -----------------------------------------------------------------------------
-# 绘图函数
+# Plotting functions
 # -----------------------------------------------------------------------------
 
 def plot_lod(
@@ -122,7 +125,7 @@ def plot_lod(
                 data[method] = dict(zip(df["copy_number"].astype(int), df["recall"].astype(float)))
 
     if not data:
-        print("[ERROR] 没有任何方法的有效数据，无法绘制 LOD 曲线", file=sys.stderr)
+        print("[ERROR] No valid method data available to plot LOD curves", file=sys.stderr)
         return
 
     fig, ax = plt.subplots(figsize=(8, 6))
@@ -132,7 +135,7 @@ def plot_lod(
         ax.plot(sorted_cns, sorted_recalls, marker="o", linewidth=2,
                 color=COLORS.get(method, "#000000"), label=method)
 
-    # 标注 LOD
+    # Annotate LOD points
     lod_files = {
         "MicroDNA Map (WGS)": lod_json_microdna,
         "MicroDNA Map (Circle-seq)": lod_json_microdna_circseq,
@@ -184,7 +187,7 @@ def plot_comparison(
 
     all_cns = sorted(set().union(*[set(d.keys()) for d in methods_data.values() if d]))
     if not all_cns:
-        print("[ERROR] 没有可用数据绘制 comparison 图", file=sys.stderr)
+        print("[ERROR] No valid data available to plot comparison charts", file=sys.stderr)
         return
 
     metrics = ["precision", "recall", "f1"]
@@ -219,7 +222,7 @@ def plot_comparison(
 
 def plot_roc_pr(roc_data: Path, output_dir: Path) -> None:
     if not roc_data.exists():
-        print(f"[ERROR] ROC 数据文件不存在: {roc_data}", file=sys.stderr)
+        print(f"[ERROR] ROC data file not found: {roc_data}", file=sys.stderr)
         return
     df = pd.read_csv(roc_data, sep="\t")
     required_cols = {"copy_number", "fpr", "tpr", "precision", "recall"}
@@ -271,28 +274,28 @@ def plot_boundary(boundary_data: Path, output_dir: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="整合的绘图工具")
+    parser = argparse.ArgumentParser(description="Unified benchmark plotting utility")
     parser.add_argument("--plot", required=True,
                         choices=["lod", "comparison", "roc_pr", "boundary", "kde"],
-                        help="要绘制的图类型")
-    # 共有参数
+                        help="Plot type to generate")
+    # Shared metric inputs
     parser.add_argument("--microdna_metrics", type=Path, help="MicroDNA Map (WGS) summary_metrics.tsv")
     parser.add_argument("--microdna_circseq_metrics", type=Path, help="MicroDNA Map (Circle-seq) summary_metrics.tsv")
     parser.add_argument("--circseq_metrics", type=Path, help="Circle-Map (Circle-seq) summary_metrics.tsv")
     parser.add_argument("--circseq_wgs_metrics", type=Path, help="Circle-Map (WGS) summary_metrics.tsv")
     
-    # LOD 特有参数
+    # LOD-specific options
     parser.add_argument("--lod_threshold", type=float, default=DEFAULT_LOD_THRESHOLD,
-                        help=f"LOD 阈值 (默认: {DEFAULT_LOD_THRESHOLD})")
+                        help=f"LOD recall threshold (default: {DEFAULT_LOD_THRESHOLD})")
     parser.add_argument("--lod_json_microdna", type=Path, help="MicroDNA Map (WGS) lod_analysis.json")
     parser.add_argument("--lod_json_microdna_circseq", type=Path, help="MicroDNA Map (Circle-seq) lod_analysis.json")
     parser.add_argument("--lod_json_circseq", type=Path, help="Circle-Map (Circle-seq) lod_analysis.json")
     parser.add_argument("--lod_json_circseq_wgs", type=Path, help="Circle-Map (WGS) lod_analysis.json")
     
-    # 其它参数
-    parser.add_argument("--roc_data", type=Path, help="ROC/PR 数据文件（TSV）")
-    parser.add_argument("--boundary_data", type=Path, help="边界误差数据文件（TSV）")
-    parser.add_argument("--output_dir", required=True, type=Path, help="输出目录")
+    # Additional plot inputs
+    parser.add_argument("--roc_data", type=Path, help="ROC/PR data file (TSV)")
+    parser.add_argument("--boundary_data", type=Path, help="Boundary error data file (TSV)")
+    parser.add_argument("--output_dir", required=True, type=Path, help="Output directory")
 
     args = parser.parse_args()
 

@@ -4,22 +4,23 @@
 run_microdna_map_direct.py
 ==========================
 
-直接使用 MicroDNA Map v2.0 深度学习模型扫描参考基因组序列,
-不依赖 CNVkit 调用 CNV 区域。将指定基因组区域切分为连续长片段,
-调用 scripts/predict.py --mode long 进行滑动窗口检测, 最后合并输出标准 BED。
+Directly scans reference genome sequences using the MicroDNA Map deep learning
+classifier (ResNet-ConvSA) without upstream CNV/MicroScan candidate screening. Splits target
+genomic regions into contiguous long segments, invokes scripts/predict.py --mode long
+for cascaded sliding-window inference, and merges predictions into a standard BED file.
 
-与 run_microdna_map.py 的区别:
-  - 无需比对 reads 和 CNV 调用
-  - 直接从参考基因组序列中扫描 microDNA
-  - 可作为 MicroDNA Map 独立于 CNV 的替代检测模式
+Differences vs. run_microdna_map.py:
+  - Does not require read alignment or CNV/coverage screening
+  - Scans microDNA directly from reference genome sequences
+  - Serves as a CNV-independent alternative scanning mode for MicroDNA Map
 
-依赖:
-  - pysam (读取参考基因组)
-  - scripts/predict.py 及模型文件
+Dependencies:
+  - pysam (reference FASTA access)
+  - scripts/predict.py and trained model checkpoint
 
-使用示例:
+Usage:
   python benchmark/detect/run_microdna_map_direct.py \
-      --reference /path/to/hg19.fa \
+      --reference refs/hg19.fa \
       --output_dir benchmark/results/detect/microdna_direct \
       --model_path ./models/6.pth \
       --region chr21 \
@@ -41,15 +42,15 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BENCHMARK_DIR = Path(__file__).resolve().parents[1]
 
 DEFAULT_OUTPUT_DIR = BENCHMARK_DIR / "results" / "detect" / "microdna_direct"
-DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "6.pth"
+DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "hnm3_size8_newdata.pth"
 DEFAULT_LIMIT = "0.99"
 DEFAULT_SEGMENT_LENGTH = 1_000_000  # 1 Mb
 
 
 def parse_region(region_str: str) -> Tuple[str, int, int]:
     """
-    解析区域字符串: chr1 或 chr1:1000-2000
-    返回 (chrom, start, end), 0-based 半开区间。end=None 表示到染色体末尾。
+    Parse a genomic region string such as 'chr1' or 'chr1:1000-2000'.
+    Returns 0-based half-open (chrom, start, end); end=None extends to chromosome end.
     """
     if ":" in region_str:
         chrom, coords = region_str.split(":", 1)
@@ -63,7 +64,7 @@ def parse_region(region_str: str) -> Tuple[str, int, int]:
 
 
 def read_region_file(bed_path: Path) -> List[Tuple[str, int, int]]:
-    """从 BED 文件读取区域。"""
+    """Read target regions from a BED file."""
     regions = []
     with open(bed_path, "r") as f:
         for line in f:
@@ -85,8 +86,8 @@ def write_fasta_segments(
     output_dir: Path,
 ) -> List[Path]:
     """
-    将 [start, end) 按 segment_length 切分, 写入 FASTA。
-    Header 格式: >chrom:seg_start-seg_end (predict.py 可解析)
+    Split [start, end) into chunks of segment_length and write to FASTA files.
+    Header format: >chrom:seg_start-seg_end (parsed by predict.py).
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     files = []
@@ -116,26 +117,26 @@ def run_microdna_direct(
     regions: Optional[List[Tuple[str, int, int]]] = None,
     segment_length: int = DEFAULT_SEGMENT_LENGTH,
 ) -> Path:
-    """执行直接扫描流程, 返回标准化 BED 文件路径。"""
+    """Run the direct genome scanning workflow and return the standardized BED path."""
     output_dir.mkdir(parents=True, exist_ok=True)
     log_file = output_dir / "microdna_direct.log"
-    print(f"[INFO] 输出目录: {output_dir}")
+    print(f"[INFO] Output directory: {output_dir}")
 
-    # 确保 faidx 索引
+    # Ensure faidx index exists
     if not (reference.parent / (reference.name + ".fai")).exists():
-        print("[INFO] 建立参考基因组 faidx 索引...")
+        print("[INFO] Building reference genome faidx index...")
         subprocess.run(["samtools", "faidx", str(reference)], check=True)
 
     fasta = pysam.FastaFile(str(reference))
 
     if not regions:
-        print("[WARN] 未指定扫描区域, 将扫描所有染色体 (可能非常耗时)")
+        print("[WARN] No target regions specified; scanning all chromosomes (may be very slow)")
         regions = []
         for ref in fasta.references:
             length = fasta.get_reference_length(ref)
             regions.append((ref, 0, length))
 
-    # 切分片段
+    # Split target regions into FASTA segments
     segment_dir = output_dir / "segments"
     segment_dir.mkdir(parents=True, exist_ok=True)
     for f in segment_dir.glob("*.fa"):
@@ -144,7 +145,7 @@ def run_microdna_direct(
     total_segments = 0
     for chrom, start, end in regions:
         if chrom not in fasta.references:
-            print(f"[WARN] 染色体 {chrom} 不在参考基因组中, 跳过")
+            print(f"[WARN] Chromosome {chrom} not found in reference genome; skipping")
             continue
         chrom_len = fasta.get_reference_length(chrom)
         if start is None:
@@ -152,9 +153,9 @@ def run_microdna_direct(
         if end is None or end > chrom_len:
             end = chrom_len
         if start >= end:
-            print(f"[WARN] 区域 {chrom}:{start}-{end} 无效, 跳过")
+            print(f"[WARN] Invalid region {chrom}:{start}-{end}; skipping")
             continue
-        print(f"[INFO] 扫描区域 {chrom}:{start}-{end}, 长度 {end-start} bp")
+        print(f"[INFO] Scanning region {chrom}:{start}-{end} (length {end-start} bp)")
         files = write_fasta_segments(fasta, chrom, start, end, segment_length, segment_dir)
         total_segments += len(files)
 
@@ -162,26 +163,26 @@ def run_microdna_direct(
 
     final_bed = output_dir / "detected_microdna_direct.bed"
     if total_segments == 0:
-        print("[ERROR] 没有任何片段可扫描")
+        print("[ERROR] No segments available to scan")
         final_bed.write_text("")
         return final_bed
 
-    print(f"[INFO] 共生成 {total_segments} 个片段 FASTA")
+    print(f"[INFO] Generated {total_segments} segment FASTA files")
 
-    # 检查 predict.py
+    # Verify predict.py exists
     predict_script = PROJECT_ROOT / "scripts" / "predict.py"
     if not predict_script.exists():
-        raise FileNotFoundError(f"找不到 predict.py: {predict_script}")
+        raise FileNotFoundError(f"predict.py not found: {predict_script}")
 
-    # 检查模型
+    # Verify checkpoint exists
     if not model_path.exists():
-        raise FileNotFoundError(f"模型文件不存在: {model_path}")
+        raise FileNotFoundError(f"Model file not found: {model_path}")
 
-    # 运行 predict.py --mode long
+    # Run predict.py --mode long
     predict_output = output_dir / "predict_results"
     predict_output.mkdir(parents=True, exist_ok=True)
 
-    print(f"[INFO] 运行 MicroDNA Map 直接扫描...")
+    print("[INFO] Running MicroDNA Map direct scan...")
     start_time = time.time()
     cmd = [
         sys.executable, str(predict_script),
@@ -195,15 +196,15 @@ def run_microdna_direct(
     elapsed = time.time() - start_time
 
     if result.returncode != 0:
-        print(f"[ERROR] 直接扫描失败 (exit code {result.returncode})")
-        raise RuntimeError("MicroDNA Map 直接扫描失败")
+        print(f"[ERROR] Direct scan failed (exit code {result.returncode})")
+        raise RuntimeError("MicroDNA Map direct scan failed")
 
-    print(f"[INFO] 扫描完成, 耗时 {elapsed:.2f} 秒")
+    print(f"[INFO] Scan completed in {elapsed:.2f}s")
 
-    # 收集并合并 BED
+    # Collect and merge BED outputs
     bed_files = list(predict_output.glob("*.bed"))
     if not bed_files:
-        print("[WARN] 未检测到任何 microDNA (无 BED 文件)")
+        print("[WARN] No microDNA detected (no BED files produced)")
         final_bed.write_text("")
         return final_bed
 
@@ -222,7 +223,7 @@ def run_microdna_direct(
                     out_f.write(f"{chrom}\t{start}\t{end}\tmicrodna_{count}\t1.0\n")
                     count += 1
 
-    print(f"[INFO] 合并完成, 共 {count} 条记录 -> {final_bed}")
+    print(f"[INFO] Merge complete: {count} records -> {final_bed}")
 
     with open(log_file, "a") as log:
         log.write(f"Total time: {elapsed:.2f}s, detections: {count}\n")
@@ -232,22 +233,22 @@ def run_microdna_direct(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="直接使用 MicroDNA Map v2.0 模型扫描参考基因组 (不依赖 CNV)"
+        description="Directly scan reference genome with MicroDNA Map (without CNV screening)"
     )
     parser.add_argument("--reference", required=True, type=Path,
-                        help="参考基因组 FASTA 文件")
+                        help="Reference genome FASTA file")
     parser.add_argument("--output_dir", required=True, type=Path,
-                        help="输出目录")
+                        help="Output directory")
     parser.add_argument("--model_path", type=Path, default=DEFAULT_MODEL_PATH,
-                        help="模型文件路径 (默认: models/6.pth)")
+                        help="Path to model checkpoint (default: models/6.pth)")
     parser.add_argument("--limit", type=str, default=DEFAULT_LIMIT,
-                        help="识别阈值 (默认: 0.99)")
+                        help="Probability threshold (default: 0.99)")
     parser.add_argument("--region", action="append", type=str, default=None,
-                        help="指定扫描区域, 格式 chr1 或 chr1:1000-2000, 可多次指定")
+                        help="Target region to scan (e.g., chr1 or chr1:1000-2000); repeatable")
     parser.add_argument("--region_file", type=Path, default=None,
-                        help="BED 文件指定扫描区域, 与 --region 可同时使用")
+                        help="BED file specifying scan regions (combinable with --region)")
     parser.add_argument("--segment_length", type=int, default=DEFAULT_SEGMENT_LENGTH,
-                        help=f"切分片段长度 (默认: {DEFAULT_SEGMENT_LENGTH})")
+                        help=f"Segment length for splitting (default: {DEFAULT_SEGMENT_LENGTH})")
     return parser.parse_args()
 
 
@@ -255,7 +256,7 @@ def main() -> None:
     args = parse_args()
 
     if not args.reference.exists():
-        print(f"[ERROR] 参考基因组文件不存在: {args.reference}")
+        print(f"[ERROR] Reference genome file not found: {args.reference}")
         sys.exit(1)
 
     regions = []
@@ -267,7 +268,7 @@ def main() -> None:
         if args.region_file.exists():
             regions.extend(read_region_file(args.region_file))
         else:
-            print(f"[ERROR] region_file 不存在: {args.region_file}")
+            print(f"[ERROR] region_file not found: {args.region_file}")
             sys.exit(1)
 
     try:
@@ -279,9 +280,9 @@ def main() -> None:
             regions=regions if regions else None,
             segment_length=args.segment_length,
         )
-        print(f"\n[INFO] 直接扫描完成, 结果 BED: {detected_bed}")
+        print(f"\n[INFO] Direct scan completed; result BED: {detected_bed}")
     except Exception as e:
-        print(f"[ERROR] 执行失败: {e}", file=sys.stderr)
+        print(f"[ERROR] Execution failed: {e}", file=sys.stderr)
         sys.exit(1)
 
 

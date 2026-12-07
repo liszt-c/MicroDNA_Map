@@ -1,6 +1,4 @@
-"""
-src/hnm.py - 困难负例挖掘 (Hard Negative Mining) 模块
-"""
+"""Online hard negative mining (HNM) resampling module."""
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Subset
@@ -13,17 +11,19 @@ logger = setup_logger('hnm')
 
 def perform_hnm(model, full_dataset, current_train_subset, batch_size, num_workers, device,
                 threshold=0.1, keep_easy_ratio=0.1, balanced=False, seed=42):
-    """
-    在训练中途执行困难负例挖掘
-    
-    :param threshold: 负例的预测概率 >= 此阈值时，被定义为困难负例 (Hard Negative)
-    :param keep_easy_ratio: 保留多少比例的简单负例，以防止灾难性遗忘
-    :return: (new_train_loader, new_train_subset)
+    """Resample the training subset via online hard negative mining.
+
+    Args:
+        threshold: Probability cutoff above which negative samples are flagged as hard negatives.
+        keep_easy_ratio: Fraction of easy negatives retained to prevent catastrophic forgetting.
+
+    Returns:
+        Tuple of (new_train_loader, new_train_subset).
     """
     logger.info(f"Starting Hard Negative Mining evaluation on {len(current_train_subset)} samples...")
     model.eval()
 
-    # 必须使用 shuffle=False，以保证预测结果与 subset indices 一一对应
+    # Enforce shuffle=False to preserve 1-to-1 alignment with subset indices
     eval_loader = DataLoader(current_train_subset, batch_size=batch_size, shuffle=False,
                              num_workers=num_workers)
 
@@ -34,17 +34,15 @@ def perform_hnm(model, full_dataset, current_train_subset, batch_size, num_worke
         for inputs, labels in eval_loader:
             inputs = inputs.to(device, non_blocking=True)
             outputs = model(inputs)
-            # 提取正例 (eccDNA=1) 的预测概率
+            # Positive class (eccDNA = 1) probability
             probs = torch.softmax(outputs, dim=1)[:, 1]
             all_probs.extend(probs.cpu().numpy())
             all_labels.extend(labels.numpy())
 
     all_probs = np.array(all_probs)
     all_labels = np.array(all_labels)
-    # 获取当前训练集在全量 Dataset 中的绝对索引
     original_indices = np.array(current_train_subset.indices)
 
-    # 1. 划分样本掩码 (Masks)
     pos_mask = (all_labels == 1)
     neg_mask = (all_labels == 0)
 
@@ -60,22 +58,21 @@ def perform_hnm(model, full_dataset, current_train_subset, batch_size, num_worke
     logger.info(f"  Hard Negatives (Prob >= {threshold}): {len(hard_neg_indices)}")
     logger.info(f"  Easy Negatives (Prob <  {threshold}): {len(easy_neg_indices)}")
 
-    # 2. 采样策略：保留所有正例 + 保留所有困难负例 + 随机保留部分简单负例
+    # Retain all positives, all hard negatives, and a representative subset of easy negatives
     rng = np.random.default_rng(seed)
-    
-    # 保证简单负例的数量至少不低于困难负例，维持背景知识
+
+    # Match easy negative count to at least the hard negative count to maintain background coverage
     target_easy_count = int(len(easy_neg_indices) * keep_easy_ratio)
     target_easy_count = max(target_easy_count, len(hard_neg_indices))
-    target_easy_count = min(target_easy_count, len(easy_neg_indices))  # 防止越界
+    target_easy_count = min(target_easy_count, len(easy_neg_indices))
 
     sampled_easy_neg_indices = rng.choice(easy_neg_indices, size=target_easy_count, replace=False)
 
-    # 3. 合并新索引并打乱
     new_indices = np.concatenate([pos_indices, hard_neg_indices, sampled_easy_neg_indices])
     rng.shuffle(new_indices)
     new_train_subset = Subset(full_dataset, new_indices.tolist())
 
-    # 4. 重建 DataLoader (如果使用了类别平衡采样，需要重新计算权重)
+    # Rebuild DataLoader and recompute class-balancing weights when enabled
     sampler = None
     if balanced:
         labels = subset_labels(full_dataset, new_train_subset)

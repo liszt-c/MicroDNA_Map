@@ -4,10 +4,12 @@
 metrics.py
 ==========
 
-评估 microDNA 检测性能。
-采用基因组变异检测标准评测准则：
-- Recall: 真实位点被检测到的比例 (Truth-perspective Recall)
-- Precision: 检测结果落在真实位点上的比例 (Detected-perspective Precision)
+Evaluate microDNA detection performance using standard genomic variant evaluation criteria:
+- Recall: fraction of ground-truth loci detected (truth-perspective recall)
+- Precision: fraction of predicted loci matching ground truth (detected-perspective precision)
+
+Usage:
+    python benchmark/evaluate/metrics.py --truth_bed results/truth/microdna_truth.bed --detected_dir results/detect/microdna_map
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ DEFAULT_LOD_THRESHOLD = 0.8
 def parse_bed(file_path: Path) -> List[Tuple[str, int, int]]:
     regions = []
     if not file_path.exists():
-        print(f"[WARN] BED 文件不存在: {file_path}", file=sys.stderr)
+        print(f"[WARN] BED file not found: {file_path}", file=sys.stderr)
         return regions
     with open(file_path, "r") as f:
         for line in f:
@@ -89,7 +91,7 @@ def evaluate_pair(
             "mean_boundary_error": None,
         }
 
-    # 1. Truth 视角: 每个 truth 是否被至少一个 detected 命中 (计算 Recall)
+    # 1. Truth perspective: check whether each ground-truth interval is hit by >=1 prediction (Recall)
     tp_truth = 0
     for truth in truth_regions:
         truth_len = truth[2] - truth[1]
@@ -98,7 +100,7 @@ def evaluate_pair(
             ov = overlap_length(truth, det)
             if ov <= 0:
                 continue
-            # 重叠比例判定: 覆盖 truth 或互反重叠达标
+            # Overlap threshold check: fraction of truth interval covered
             if (ov / truth_len) >= overlap_threshold:
                 is_hit = True
                 break
@@ -108,7 +110,7 @@ def evaluate_pair(
     fn = total_truth - tp_truth
     recall = tp_truth / total_truth if total_truth > 0 else 0.0
 
-    # 2. Detected 视角: 预测的区间中有多少真正命中了真实位点 (计算 Precision)
+    # 2. Detected perspective: check how many predictions match a ground-truth locus (Precision)
     tp_detected = 0
     boundary_errors = []
 
@@ -122,7 +124,7 @@ def evaluate_pair(
             if ov <= 0:
                 continue
             truth_len = truth[2] - truth[1]
-            # 满足任一方向的重叠率
+            # Overlap ratio threshold satisfied in either direction
             ratio_truth = ov / truth_len if truth_len > 0 else 0
             ratio_det = ov / det_len if det_len > 0 else 0
 
@@ -145,7 +147,7 @@ def evaluate_pair(
     return {
         "tp_truth": tp_truth,
         "tp_detected": tp_detected,
-        "tp": tp_detected,  # 映射回通用 tp 字段，表示有效真阳性预测数
+        "tp": tp_detected,  # Mapped to standard tp field representing true-positive predictions
         "fp": fp,
         "fn": fn,
         "recall": recall,
@@ -194,7 +196,7 @@ def parse_detected_inputs(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="评估检测性能 (双向真阳性标准)")
+    parser = argparse.ArgumentParser(description="Evaluate detection performance (two-perspective TP criteria)")
     parser.add_argument("--truth_bed", required=True, type=Path)
     parser.add_argument("--detected_dir", type=Path, default=None)
     parser.add_argument("--detected_bed", action="append", type=str, default=None)
@@ -205,12 +207,12 @@ def main() -> None:
 
     truth_regions = parse_bed(args.truth_bed)
     if not truth_regions:
-        print("[ERROR] truth BED 为空", file=sys.stderr)
+        print("[ERROR] Truth BED is empty", file=sys.stderr)
         sys.exit(1)
 
     detected_dict = parse_detected_inputs(args.detected_dir, args.detected_bed)
     if not detected_dict:
-        print("[ERROR] 未提供检测结果", file=sys.stderr)
+        print("[ERROR] No detection results provided", file=sys.stderr)
         sys.exit(1)
 
     output_dir = args.output_dir
@@ -273,7 +275,7 @@ def main() -> None:
     with open(output_dir / "lod_analysis.json", "w") as jf:
         json.dump(lod_data, jf, indent=2)
 
-    print(f"[INFO] 评估完成，汇总表: {summary_file}")
+    print(f"[INFO] Evaluation completed; summary table: {summary_file}")
     print(f"[INFO] LOD (recall >= {args.lod_threshold}): {lod_data['lod']}")
 
 

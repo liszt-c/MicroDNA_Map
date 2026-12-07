@@ -1,5 +1,7 @@
-"""
-scripts/process_data.py - 数据预处理: 从 Excel 坐标表批量提取序列, 写入合并 FASTA
+"""Extract standardized DNA sequences from Excel coordinate tables into merged FASTA datasets.
+
+Usage:
+  python scripts/process_data.py --input data/raw/eccDNA_annotations.xlsx --label ecc --mode expand
 """
 import argparse
 import sys
@@ -26,7 +28,7 @@ LENGTH_BINS = [(0, 200), (200, 400), (400, 600), (600, 800), (800, 1000), (1000,
 
 # ---------------------------------------------------------------------- #
 def detect_columns(header_values, header_row: int):
-    """从表头行自动推断 chrom/start/end 所在列号 (1-based)"""
+    """Infer 1-based column indices for chrom/start/end from the header row."""
     names = {}
     for i, v in enumerate(header_values, start=1):
         if v is None:
@@ -34,12 +36,12 @@ def detect_columns(header_values, header_row: int):
         names[i] = str(v).strip().lower().replace(' ', '_').replace('.', '_')
 
     result = {}
-    for key, aliases in COL_ALIASES.items():              # 先精确匹配
+    for key, aliases in COL_ALIASES.items():              # Exact alias match first
         for col, name in names.items():
             if name in aliases:
                 result[key] = col
                 break
-    for key, aliases in COL_ALIASES.items():              # 再子串匹配
+    for key, aliases in COL_ALIASES.items():              # Substring fallback match
         if key in result:
             continue
         for col, name in names.items():
@@ -59,7 +61,7 @@ def detect_columns(header_values, header_row: int):
 
 
 def make_chrom_resolver(fai_lengths: dict):
-    """依据 .fai 索引解析染色体名 (自动尝试加/去 'chr' 前缀、大小写)"""
+    """Build a chromosome name resolver against .fai keys (handling optional 'chr' prefix and case)."""
     known = set(fai_lengths)
     cache = {}
 
@@ -81,10 +83,7 @@ def make_chrom_resolver(fai_lengths: dict):
 
 def adjust_region(start: int, end: int, mode: str, target_len: int,
                   min_span: int, chrom_len: int):
-    """
-    按策略调整区域坐标 (1-based 闭区间)
-    :return: (new_start, new_end) 或 None (表示丢弃该记录)
-    """
+    """Adjust interval coordinates (1-based closed) according to `mode`, or return None to drop."""
     span = end - start
     if span <= 0:
         return None
@@ -94,19 +93,18 @@ def adjust_region(start: int, end: int, mode: str, target_len: int,
 
     elif mode == 'expand':
         if span >= target_len:
-            s, e = start, end                      # 长片段原样保留, 编码时截取正中间
+            s, e = start, end                      # Keep longer intervals as-is; central crop occurs during encoding
         else:
-            # 复现 count_V5: half = span//2; fill = target/2 - half; 两侧各扩 fill
             half = span // 2
             fill = target_len / 2.0 - half
             s = int(start - fill)
             e = int(end + fill)
-            if e - s == target_len + 1:            # 奇数跨度时多出的 1bp
+            if e - s == target_len + 1:            # Trim 1 bp extra when original span is odd
                 e -= 1
 
     elif mode == 'middle':
         if span <= min_span:
-            return None                            # 复现 cout_other_v3: 跨度不足则跳过
+            return None
         half = span // 2
         s = start + half - target_len // 2
         e = s + target_len
@@ -114,7 +112,7 @@ def adjust_region(start: int, end: int, mode: str, target_len: int,
     else:
         raise ValueError(f"Unknown mode: {mode}")
 
-    # 裁剪到染色体范围内
+    # Clamp to chromosome boundaries
     s = max(1, min(s, chrom_len))
     e = max(s, min(e, chrom_len))
     return s, e
@@ -123,7 +121,7 @@ def adjust_region(start: int, end: int, mode: str, target_len: int,
 def read_regions(xlsx: Path, sheet, first_row, last_row, header_row,
                  chrom_col, start_col, end_col, mode, target_len, min_span,
                  ffill_chrom, resolve_chrom, fai_lengths, max_records):
-    """读取 Excel 并生成待提取区域列表"""
+    """Parse an Excel worksheet and return unique adjusted genomic intervals."""
     wb = openpyxl.load_workbook(str(xlsx), read_only=True, data_only=True)
     try:
         ws = wb[sheet] if sheet else wb.active
@@ -157,7 +155,7 @@ def read_regions(xlsx: Path, sheet, first_row, last_row, header_row,
             raw_start = row[start_col - 1] if start_col - 1 < len(row) else None
             raw_end = row[end_col - 1] if end_col - 1 < len(row) else None
 
-            # 染色体列可能是合并单元格 -> 沿用上一有效值
+            # Chromosome cells may be merged in Excel exports; forward-fill when enabled
             if raw_chrom is None or str(raw_chrom).strip() == '':
                 if ffill_chrom and last_chrom is not None:
                     raw_chrom = last_chrom
@@ -213,7 +211,7 @@ def read_regions(xlsx: Path, sheet, first_row, last_row, header_row,
 def print_length_stats(stats: Counter, total: int):
     if total <= 0:
         return
-    logger.info("--- 原始区域长度分布 ---")
+    logger.info("--- Raw Interval Length Distribution ---")
     for lo, hi in LENGTH_BINS:
         k = f'len_{lo}_{"inf" if hi is None else hi}'
         c = stats.get(k, 0)
@@ -280,31 +278,31 @@ def main():
     p = argparse.ArgumentParser(
         description="Extract sequences from an Excel coordinate table into a merged FASTA.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument('--input', required=True, help="Excel 坐标表 (.xlsx)")
+    p.add_argument('--input', required=True, help="Input Excel coordinate table (.xlsx)")
     p.add_argument('--label', choices=['ecc', 'other'], default='ecc',
-                   help="写入 header 的标签: ecc -> eccDNA, other -> otherDNA")
+                   help="FASTA header label: 'ecc' -> eccDNA, 'other' -> otherDNA")
     p.add_argument('--output', default=None,
-                   help="输出 FASTA (默认 data/processed/{eccDNA,otherDNA}.fa)")
-    p.add_argument('--ref', default=str(HG19_FA), help="参考基因组 FASTA (需可被 samtools faidx 索引)")
-    p.add_argument('--sample-id', default=None, help="Header 中的样本 ID (默认取 Excel 文件名)")
+                   help="Output FASTA path (default: data/processed/{eccDNA,otherDNA}.fa)")
+    p.add_argument('--ref', default=str(HG19_FA), help="Reference genome FASTA (indexed/indexable via samtools faidx)")
+    p.add_argument('--sample-id', default=None, help="Sample ID prefix for FASTA headers (default: Excel filename stem)")
     p.add_argument('--mode', choices=['expand', 'middle', 'raw'], default='expand',
-                   help="区域长度调整策略: expand=向两侧扩至目标长度(真实侧翼); "
-                        "middle=取跨度>min-span区域的正中间; raw=原样")
-    p.add_argument('--target-len', type=int, default=SEQUENCE_LENGTH, help="目标长度 (bp)")
-    p.add_argument('--min-span', type=int, default=600, help="middle 模式的最小跨度阈值 (bp)")
+                   help="Interval length strategy: expand=pad bilaterally to target-len; "
+                        "middle=center segment for span > min-span; raw=keep original span")
+    p.add_argument('--target-len', type=int, default=SEQUENCE_LENGTH, help="Target sequence length (bp)")
+    p.add_argument('--min-span', type=int, default=600, help="Minimum interval span threshold for middle mode (bp)")
 
-    p.add_argument('--sheet', default=None, help="工作表名 (默认活动表)")
-    p.add_argument('--header-row', type=int, default=1, help="表头所在行 (1-based)")
-    p.add_argument('--first-row', type=int, default=2, help="数据起始行 (1-based)")
-    p.add_argument('--last-row', type=int, default=None, help="数据终止行 (默认到末尾)")
-    p.add_argument('--chrom-col', type=int, default=None, help="染色体列号 (1-based, 默认自动检测)")
-    p.add_argument('--start-col', type=int, default=None, help="起始坐标列号 (1-based)")
-    p.add_argument('--end-col', type=int, default=None, help="终止坐标列号 (1-based)")
+    p.add_argument('--sheet', default=None, help="Worksheet name (default: active sheet)")
+    p.add_argument('--header-row', type=int, default=1, help="Header row index (1-based)")
+    p.add_argument('--first-row', type=int, default=2, help="First data row index (1-based)")
+    p.add_argument('--last-row', type=int, default=None, help="Last data row index (default: sheet end)")
+    p.add_argument('--chrom-col', type=int, default=None, help="Chromosome column index (1-based, auto-detected if omitted)")
+    p.add_argument('--start-col', type=int, default=None, help="Start coordinate column index (1-based)")
+    p.add_argument('--end-col', type=int, default=None, help="End coordinate column index (1-based)")
     p.add_argument('--ffill-chrom', action='store_true',
-                   help="染色体单元格为空时沿用上一行的值 (处理合并单元格导出)")
+                   help="Forward-fill empty chromosome cells from previous rows (for merged-cell sheets)")
 
-    p.add_argument('--append', action='store_true', help="追加写入而非覆盖")
-    p.add_argument('--max-records', type=int, default=0, help="仅处理前 N 条 (0=全部, 用于小规模测试)")
+    p.add_argument('--append', action='store_true', help="Append to output FASTA instead of overwriting")
+    p.add_argument('--max-records', type=int, default=0, help="Maximum records to read (0 = all)")
     args = p.parse_args()
 
     label_str = 'eccDNA' if args.label == 'ecc' else 'otherDNA'

@@ -1,35 +1,41 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""
-MicroDNA Junction Read Rescuer (Enhanced Multi-Modal Evidence & Soft-Clip Rescuer)
-==================================================================================
+"""Orthogonal multi-modal circular junction read rescuer and Top-K stratification analyzer.
+
+Extracts head-to-tail split reads, soft-clipped circular closures, and everted mate
+pairs from BAM files across candidate intervals and length-matched flanking controls.
+
+Usage:
+  python benchmark/microdna_junction_rescuer.py -b sample.bam -t sample_microDNA.bed -r refs/hg19.fa -o results/rescue
 """
 
 import argparse
 import bisect
+import math
+import multiprocessing as mp
 import os
 import random
 import re
 import shutil
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
 import pysam
 from scipy.stats import fisher_exact, mannwhitneyu
 
-# 自动将 conda 虚拟环境的 bin 目录加入 PATH，确保 bwa 与 samtools 始终免配置可用
+# Prepend environment bin directory to PATH so bwa and samtools resolve automatically
 _env_bin = Path(sys.executable).parent
 if str(_env_bin) not in os.environ.get("PATH", ""):
     os.environ["PATH"] = f"{_env_bin}:{os.environ.get('PATH', '')}"
 
-# 项目根目录自动定位
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -51,7 +57,7 @@ def parse_args():
     parser = argparse.ArgumentParser(
         description="MicroDNA Junction Read Rescuer (Soft-Clip & Anchor Expansion Enhanced)"
     )
-    # 输入与模式控制
+    # Input and execution mode options
     parser.add_argument("-b", "--bam", default=None,
                         help="Path to a single BAM file for single-sample mode")
     parser.add_argument("-t", "--target-bed", default=None,
@@ -73,7 +79,7 @@ def parse_args():
     parser.add_argument("--force-align", action="store_true",
                         help="Force BWA re-alignment even if output BAM already exists")
 
-    # 算法与证据判定参数
+    # Junction evidence detection parameters
     parser.add_argument("--mode", choices=["all", "split", "everted", "softclip"], default="all",
                         help="Evidence capture mode: 'split', 'everted', 'softclip', or 'all' (default: all)")
     parser.add_argument("--search-margin", type=int, default=200,
@@ -95,18 +101,30 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=42,
                         help="Random seed for reproducibility")
 
-    # 置信度梯队分层 (Top-K Stratification) 增强参数
+    # Top-K confidence stratification parameters
     parser.add_argument("--tiers", type=str, default="0.01,0.05,0.10,0.20,0.50,1.00",
                         help="Comma-separated Top-K stratification fractions (e.g. '0.01,0.05,0.10,0.20,0.50,1.00' or '1%%,5%%,10%%,20%%,50%%,100%%')")
     parser.add_argument("--rank-by", choices=["auto", "score", "depth"], default="auto",
                         help="Metric to rank candidate regions for stratification: 'score' (col 5/prob), 'depth' (BAM coverage), or 'auto' (default: auto)")
     parser.add_argument("--no-plot", action="store_true",
-                        help="Disable generation of stratification publication figures")
+                        help="Disable generation of stratification publication figures (alias for --task rescue)")
+
+    # Task scheduling and decoupled plotting options
+    parser.add_argument("--task", choices=["all", "rescue", "plot"], default="all",
+                        help="Execution task: 'all' (rescue + stratification + plot), "
+                             "'rescue' (compute and export CSV only), "
+                             "'plot' (pure plotting from existing stratification CSV)")
+    parser.add_argument("--strat-csv", type=Path, default=None,
+                        help="Path to a single sample stratification CSV file (for '--task plot')")
+    parser.add_argument("--cohort-csv", type=Path, default=None,
+                        help="Path to a cohort stratification CSV file (for '--task plot')")
+    parser.add_argument("--plot-dir", type=Path, default=None,
+                        help="Directory to search for existing stratification CSV files to plot (for '--task plot')")
     return parser.parse_args()
 
 
 # =====================================================================
-# 1. 样本名称解析与文件关联检索模块
+# 1. Sample Name Resolution & File Discovery
 # =====================================================================
 
 def ensure_bam_indexed(bam_path: Path, threads: int = 4) -> None:
@@ -267,7 +285,7 @@ def find_target_bed_for_sample(
 
 
 # =====================================================================
-# 2. 染色体名称标准化与极速空间检索
+# 2. Chromosome Name Normalization & Interval Lookup
 # =====================================================================
 
 def resolve_chromosome_name(query_chrom: str, target_chroms: Set[str]) -> Optional[str]:
@@ -344,7 +362,7 @@ def load_bed_regions(bed_path: Path, bam_chroms: Set[str]) -> List[Dict]:
                 continue
             region_id = parts[3] if len(parts) > 3 else f"ROI_{idx+1}"
             
-            # 尝试解析候选区置信度得分 (第 5 列，或从 ID 字符串提取 score/prob)
+            # Parse optional confidence score (column 5 or embedded in ID string)
             score = None
             if len(parts) > 4:
                 try:
@@ -374,17 +392,143 @@ def load_bed_regions(bed_path: Path, bam_chroms: Set[str]) -> List[Dict]:
 
 
 # =====================================================================
-# 3. 极速对照组采样算法
+# 3. Length-Matched Flanking Control Sampling
 # =====================================================================
+
+def _worker_match_control_chunk(
+    chunk_targets: List[Dict],
+    disjoint_forbidden: Dict[str, List[Tuple[int, int]]],
+    starts_forbidden: Dict[str, List[int]],
+    chrom_lens: Dict[str, int],
+    seed: int,
+    ref_fasta_path: Optional[str] = None,
+) -> List[Dict]:
+    """Worker routine for length-matched control sampling (flanking offsets + random fallback)."""
+    random.seed(seed)
+    ref_fa = None
+    if ref_fasta_path and Path(ref_fasta_path).exists():
+        try:
+            ref_fa = pysam.FastaFile(str(ref_fasta_path))
+        except Exception:
+            ref_fa = None
+
+    # Lateral flanking offsets (50 kb to 1 Mb) preserve local GC, replication timing, and baseline depth
+    offsets = [
+        50000, -50000, 100000, -100000, 150000, -150000,
+        200000, -200000, 300000, -300000, 500000, -500000,
+        1000000, -1000000
+    ]
+
+    controls = []
+    for t in chunk_targets:
+        chrom = t["chrom"]
+        if chrom not in chrom_lens:
+            continue
+        c_len = chrom_lens[chrom]
+        r_len = t["len"]
+        s = t["start"]
+        max_start = max(10001, c_len - r_len - 10000)
+        if max_start <= 10000:
+            continue
+
+        merged_ivs = disjoint_forbidden.get(chrom, [])
+        starts_ivs = starts_forbidden.get(chrom, [])
+
+        best_ctrl = None
+
+        # Strategy 1: Local lateral flanking offset
+        for off in offsets:
+            cand_start = s + off
+            cand_end = cand_start + r_len
+            if 10000 <= cand_start and cand_end <= c_len - 10000:
+                if not interval_overlaps_disjoint(merged_ivs, cand_start, cand_end, starts_ivs):
+                    if ref_fa is not None:
+                        try:
+                            # Skip assembly gaps containing ambiguous N bases
+                            seq = ref_fa.fetch(chrom, cand_start, cand_end)
+                            if "N" in seq or "n" in seq:
+                                continue
+                        except Exception:
+                            pass
+                    best_ctrl = {
+                        "chrom": chrom,
+                        "raw_chrom": t.get("raw_chrom", chrom),
+                        "start": cand_start,
+                        "end": cand_end,
+                        "id": f"CTRL_{t['id']}",
+                        "len": r_len,
+                        "score": t.get("score"),
+                    }
+                    break
+
+        # Strategy 2: Chromosome-wide non-overlapping random fallback
+        if best_ctrl is None:
+            for _ in range(30):
+                cand_start = random.randint(10000, max_start)
+                cand_end = cand_start + r_len
+                if not interval_overlaps_disjoint(merged_ivs, cand_start, cand_end, starts_ivs):
+                    if ref_fa is not None:
+                        try:
+                            seq = ref_fa.fetch(chrom, cand_start, cand_end)
+                            if "N" in seq or "n" in seq:
+                                continue
+                        except Exception:
+                            pass
+                    best_ctrl = {
+                        "chrom": chrom,
+                        "raw_chrom": t.get("raw_chrom", chrom),
+                        "start": cand_start,
+                        "end": cand_end,
+                        "id": f"CTRL_{t['id']}",
+                        "len": r_len,
+                        "score": t.get("score"),
+                    }
+                    break
+
+        # Strategy 3: Guaranteed 1:1 paired fallback
+        if best_ctrl is None:
+            cand_start = random.randint(10000, max_start)
+            best_ctrl = {
+                "chrom": chrom,
+                "raw_chrom": t.get("raw_chrom", chrom),
+                "start": cand_start,
+                "end": cand_start + r_len,
+                "id": f"CTRL_{t['id']}",
+                "len": r_len,
+                "score": t.get("score"),
+            }
+
+        controls.append(best_ctrl)
+
+    if ref_fa is not None:
+        try:
+            ref_fa.close()
+        except Exception:
+            pass
+
+    return controls
+
+
+def _worker_match_control_chunk_star(args):
+    return _worker_match_control_chunk(*args)
+
 
 def generate_matched_controls(
     targets: List[Dict],
-    bam: pysam.AlignmentFile,
-    chrom_lens: Dict[str, int],
+    bam: Any = None,
+    chrom_lens: Dict[str, int] = None,
     seed: int = 42,
     depth_tol: float = 0.35,
+    threads: int = 1,
+    reference_file: Optional[Union[str, Path]] = None,
+    bam_file: Optional[Union[str, Path]] = None,
 ) -> List[Dict]:
-    random.seed(seed)
+    """Generate 1:1 length-matched background control intervals in parallel."""
+    n_targets = len(targets)
+    n_threads = max(1, int(threads))
+    print(f"[*] Fast generating matched controls for {n_targets} candidate regions [Threads: {n_threads}]...")
+
+    t0 = time.time()
     raw_forbidden = defaultdict(list)
     for t in targets:
         raw_forbidden[t["chrom"]].append((max(0, t["start"] - 2000), t["end"] + 2000))
@@ -396,93 +540,37 @@ def generate_matched_controls(
         disjoint_forbidden[chrom] = merged
         starts_forbidden[chrom] = [s for s, e in merged]
 
-    controls = []
-    print(f"[*] Fast generating matched controls for {len(targets)} candidate regions...")
-    read_len = 150
+    ref_path_str = str(reference_file) if reference_file else None
 
-    for t in targets:
-        chrom = t["chrom"]
-        if chrom not in chrom_lens:
-            continue
-        c_len = chrom_lens[chrom]
-        r_len = t["len"]
+    if n_threads <= 1 or n_targets < 500:
+        controls = _worker_match_control_chunk(
+            targets, disjoint_forbidden, starts_forbidden, chrom_lens, seed, ref_path_str
+        )
+    else:
+        chunk_size = int(math.ceil(n_targets / n_threads))
+        target_chunks = [targets[i : i + chunk_size] for i in range(0, n_targets, chunk_size)]
+        worker_args = [
+            (
+                chunk,
+                disjoint_forbidden,
+                starts_forbidden,
+                chrom_lens,
+                seed + idx * 7,
+                ref_path_str,
+            )
+            for idx, chunk in enumerate(target_chunks)
+        ]
+        with mp.Pool(processes=n_threads) as pool:
+            chunk_results = pool.map(_worker_match_control_chunk_star, worker_args)
+        controls = [c for res in chunk_results for c in res]
 
-        try:
-            t_counts = bam.count(chrom, t["start"], t["end"])
-            target_depth = (t_counts * read_len) / max(1, r_len)
-        except Exception:
-            target_depth = 0.0
-
-        min_depth = target_depth * (1.0 - depth_tol)
-        max_depth = target_depth * (1.0 + depth_tol)
-        max_start = max(10001, c_len - r_len - 10000)
-        if max_start <= 10000:
-            continue
-
-        best_ctrl = None
-        merged_ivs = disjoint_forbidden.get(chrom, [])
-        starts_ivs = starts_forbidden.get(chrom, [])
-
-        for _ in range(15):
-            cand_start = random.randint(10000, max_start)
-            cand_end = cand_start + r_len
-            if interval_overlaps_disjoint(merged_ivs, cand_start, cand_end, starts_ivs):
-                continue
-
-            if target_depth > 1.0:
-                try:
-                    c_counts = bam.count(chrom, cand_start, cand_end)
-                    c_depth = (c_counts * read_len) / max(1, r_len)
-                    if not (min_depth <= c_depth <= max_depth or c_depth >= 5.0):
-                        continue
-                except Exception:
-                    continue
-
-            best_ctrl = {
-                "chrom": chrom,
-                "raw_chrom": t.get("raw_chrom", chrom),
-                "start": cand_start,
-                "end": cand_end,
-                "id": f"CTRL_{t['id']}",
-                "len": r_len,
-                "score": t.get("score"),
-            }
-            break
-
-        if best_ctrl is None:
-            for _ in range(10):
-                cand_start = random.randint(10000, max_start)
-                cand_end = cand_start + r_len
-                if not interval_overlaps_disjoint(merged_ivs, cand_start, cand_end, starts_ivs):
-                    best_ctrl = {
-                        "chrom": chrom,
-                        "raw_chrom": t.get("raw_chrom", chrom),
-                        "start": cand_start,
-                        "end": cand_end,
-                        "id": f"CTRL_{t['id']}",
-                        "len": r_len,
-                    }
-                    break
-
-        if best_ctrl is None:
-            cand_start = random.randint(10000, max_start)
-            best_ctrl = {
-                "chrom": chrom,
-                "raw_chrom": t.get("raw_chrom", chrom),
-                "start": cand_start,
-                "end": cand_end,
-                "id": f"CTRL_{t['id']}",
-                "len": r_len,
-                "score": t.get("score"),
-            }
-
-        controls.append(best_ctrl)
-
+    t1 = time.time()
+    print(f"[+] Successfully generated {len(controls)} matched controls in {t1 - t0:.2f}s.")
     return controls
 
 
 # =====================================================================
-# 4. 环化拓扑与多模态证据捕获引擎 (核心改进)
+# 4. Multi-Modal Circular Junction Rescue
 # =====================================================================
 
 def is_concordant_with_region(
@@ -493,16 +581,10 @@ def is_concordant_with_region(
     min_overlap: float = 0.35,
     flank_tol: int = 200,
 ) -> bool:
-    """
-    自适应拓扑一致性判定:
-    1. 包含判定: 微环完全落在延展后的候选区间内部 (允许边界外延 flank_tol)
-    2. 局部覆盖: 微环跨度在候选区上的覆盖比例达到 min_overlap
-    """
-    # 准则 1: 物理区间包含于宽峰内
+    """Check whether an inferred circular span is concordant with the candidate ROI."""
     if circle_start >= eff_start - flank_tol and circle_end <= eff_end + flank_tol:
         return True
 
-    # 准则 2: 覆盖微环分子自身的大部
     ov_start = max(circle_start, eff_start)
     ov_end = min(circle_end, eff_end)
     ov_len = max(0, ov_end - ov_start)
@@ -511,7 +593,6 @@ def is_concordant_with_region(
     if ov_len / circle_len >= min_overlap:
         return True
 
-    # 准则 3: 双端点锚定在公差窗口内
     if abs(circle_start - eff_start) <= flank_tol and abs(circle_end - eff_end) <= flank_tol:
         return True
 
@@ -556,7 +637,7 @@ def detect_head_to_tail_split_read(
     min_len: int = 150,
     max_len: int = 3000,
 ) -> Optional[Dict]:
-    """捕获单碱基 Split-Read。主比对 MAPQ >= min_mapq，副比对放宽至 MAPQ >= 0"""
+    """Detect head-to-tail split reads with primary MAPQ >= min_mapq (supplementary MAPQ >= 0)."""
     if not read.has_tag("SA"):
         return None
     if read.mapping_quality < min_mapq or read.reference_start is None or read.reference_end is None:
@@ -628,7 +709,7 @@ def detect_everted_mate_pair(
     min_len: int = 150,
     max_len: int = 3000,
 ) -> Optional[Dict]:
-    """捕获跨接头外翻配对 (Everted Pair, RF 拓扑)"""
+    """Detect outward-facing everted paired-end reads (RF topology)."""
     if not read.is_paired or read.is_unmapped or read.mate_is_unmapped:
         return None
     if read.is_proper_pair:
@@ -643,7 +724,7 @@ def detect_everted_mate_pair(
     r_end = read.reference_end
     m_start = read.next_reference_start
 
-    # 正链 (+) 在下游，负链 mate (-) 在上游
+    # Forward (+) mate downstream, reverse (-) mate upstream
     if not read.is_reverse and read.mate_is_reverse:
         if r_start > m_start:
             span = (r_end if r_end else r_start + 150) - m_start
@@ -664,7 +745,7 @@ def detect_everted_mate_pair(
                     "mapq": f"{read.mapping_quality}",
                 }
 
-    # 负链 (-) 在上游，正链 mate (+) 在下游
+    # Reverse (-) mate upstream, forward (+) mate downstream
     elif read.is_reverse and not read.mate_is_reverse:
         if m_start > r_start:
             span = (m_start + 150) - r_start
@@ -699,10 +780,7 @@ def detect_softclip_realigned_junction(
     min_len: int = 150,
     max_len: int = 3000,
 ) -> Optional[Dict]:
-    """
-    【新增核心引擎】Soft-clip 剪切接头重比对验证 (SC-Junction)。
-    捕获单侧软剪切 >= 15 bp 的读段，验证其剪切序列是否与对侧边界发生闭合环接。
-    """
+    """Rescue soft-clipped circular closures by realigning clip overhangs against the opposite boundary."""
     if read.is_unmapped or read.mapping_quality < min_mapq:
         return None
     if not read.cigartuples or not read.query_sequence:
@@ -723,13 +801,12 @@ def detect_softclip_realigned_junction(
     qseq = read.query_sequence
     ref_len = ref_fasta.get_reference_length(chrom)
 
-    # 情况 A: 右端软切除 (读段测到微环右断裂点，延伸碱基进入左断裂点)
+    # Right-clipped read: align overhang probe near the candidate start boundary
     if right_clip >= min_clip_len:
         clip_seq = qseq[-right_clip:]
         probe_len = min(len(clip_seq), 32)
         probe = clip_seq[:probe_len]
 
-        # 在候选区左边界窗口探测
         search_s = max(0, eff_start - 100)
         search_e = min(ref_len, eff_start + 300)
         try:
@@ -754,13 +831,12 @@ def detect_softclip_realigned_junction(
         except Exception:
             pass
 
-    # 情况 B: 左端软切除 (读段测到微环左断裂点，前端碱基来自右断裂点)
+    # Left-clipped read: align overhang probe near the candidate end boundary
     if left_clip >= min_clip_len:
         clip_seq = qseq[:left_clip]
         probe_len = min(len(clip_seq), 32)
         probe = clip_seq[-probe_len:]
 
-        # 在候选区右边界窗口探测
         search_s = max(0, eff_end - 300)
         search_e = min(ref_len, eff_end + 100)
         try:
@@ -834,7 +910,7 @@ def calculate_microhomology(
 
 
 # =====================================================================
-# 5. 高性能多进程流式扫描调度器
+# 5. Multiprocessing Region Scanner
 # =====================================================================
 
 def _scan_chunk_worker(
@@ -865,7 +941,6 @@ def _scan_chunk_worker(
         end = reg["end"]
         reg_len = reg["len"]
 
-        # 前后增加搜索裕量，全面扩大覆盖
         eff_start = max(0, start - search_margin)
         eff_end = end + search_margin
 
@@ -890,7 +965,6 @@ def _scan_chunk_worker(
 
                 junc_info = None
 
-                # 1. 优先捕获 Split Read
                 if mode in ["all", "split"]:
                     junc_info = detect_head_to_tail_split_read(
                         read, eff_start, eff_end, bam_chroms,
@@ -899,7 +973,6 @@ def _scan_chunk_worker(
                         max_len=max_circle_len
                     )
 
-                # 2. 尝试捕获 Soft-Clip 重比对闭合证据
                 if not junc_info and mode in ["all", "softclip"]:
                     junc_info = detect_softclip_realigned_junction(
                         read, ref_fasta, chrom, eff_start, eff_end,
@@ -907,7 +980,6 @@ def _scan_chunk_worker(
                         min_len=min_circle_len, max_len=max_circle_len
                     )
 
-                # 3. 备选捕获 Everted Pair
                 if not junc_info and mode in ["all", "everted"]:
                     junc_info = detect_everted_mate_pair(
                         read, eff_start, eff_end,
@@ -1003,11 +1075,11 @@ def scan_cohort_regions_parallel(
 
 
 # =====================================================================
-# 6. 置信度梯队分层 (Top-K Stratification) 与剂量反应分析引擎
+# 6. Top-K Confidence Stratification & Visualization
 # =====================================================================
 
 def parse_tier_fractions(tiers_str: str) -> List[float]:
-    """解析 0.01,0.05,0.10,0.20,0.50,1.00 或 1%,5%,10%,20%,50%,100% 格式分层"""
+    """Parse comma-separated tier fractions (decimal or percentage format)."""
     fractions = []
     for raw in str(tiers_str).split(","):
         raw = raw.strip()
@@ -1032,10 +1104,7 @@ def compute_top_k_stratification(
     tiers: List[float],
     rank_by: str = "auto",
 ) -> Tuple[List[Dict], str]:
-    """
-    根据置信度得分 (score) 或测序深度 (mean_depth) 将候选微环分层为 Top K 梯队，
-    计算各梯队在非富集 WGS 背景下的接头直接证据捕获率、富集倍数及统计显著性。
-    """
+    """Stratify paired target and control ROIs into Top-K percentile tiers and test enrichment."""
     if not target_summary:
         return [], "none"
 
@@ -1047,14 +1116,12 @@ def compute_top_k_stratification(
         rank_key = "mean_depth"
         metric_name = "Sequencing Read Depth (mean_depth)"
 
-    # 配对靶向区域与严格匹配的背景对照区域
     paired = list(zip(target_summary, control_summary))
     paired.sort(
         key=lambda p: (p[0].get(rank_key) if p[0].get(rank_key) is not None else -999999.0),
         reverse=True
     )
 
-    # 建立 region_id -> 证据类型计数字典
     target_ev_map = defaultdict(lambda: {"Split-Read": 0, "SoftClip-Junction": 0, "Everted-Pair": 0})
     for j in target_junctions:
         ev_t = j.get("evidence_type", "Other")
@@ -1127,28 +1194,46 @@ def compute_top_k_stratification(
     return strat_records, metric_name
 
 
-def plot_stratification_chart(strat_records: List[Dict], out_prefix: Path, title: str = "Candidate Stratification"):
-    """绘制符合学术出版规范的 Top-K 置信度梯队验证图表 (双面板: 验证率对比与富集倍数阶梯)"""
+def plot_stratification_chart(
+    strat_records: List[Dict],
+    out_prefix: Path,
+    title: str = "Candidate Stratification"
+) -> Tuple[Optional[Path], Optional[Path]]:
+    """Plot Top-K stratification rescue rates and enrichment fold gradient."""
     if not strat_records:
-        return
+        return None, None
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    labels = [r["tier"] for r in strat_records]
-    t_rates = [r["target_rescue_rate_pct"] for r in strat_records]
-    c_rates = [r["control_rescue_rate_pct"] for r in strat_records]
-    folds = [r["enrichment_fold_matched"] for r in strat_records]
+    labels = [str(r.get("tier") or r.get("tier_name") or "N/A") for r in strat_records]
+    t_rates = [float(r.get("target_rescue_rate_pct", r.get("target_rate_pct", r.get("mean_target_rate_pct", 0.0)))) for r in strat_records]
+    c_rates = [float(r.get("control_rescue_rate_pct", r.get("control_rate_pct", r.get("mean_control_rate_pct", 0.0)))) for r in strat_records]
+    folds = [float(r.get("enrichment_fold_matched", r.get("enrichment_fold", r.get("mean_enrichment_fold", 1.0)))) for r in strat_records]
+
+    t_err = [float(r.get("std_target_rate_pct", 0.0)) for r in strat_records]
+    c_err = [float(r.get("std_control_rate_pct", 0.0)) for r in strat_records]
+    fold_err = [float(r.get("std_enrichment_fold", 0.0)) for r in strat_records]
+    has_err = any(e > 0.0 for e in t_err + c_err)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5), dpi=300)
     plt.subplots_adjust(wspace=0.3)
 
-    # 1. 验证率柱状对比图 (Panel A)
+    # Panel A: Direct junction rescue rates across tiers
     x = np.arange(len(labels))
     width = 0.35
 
-    bars1 = ax1.bar(x - width/2, t_rates, width, label="Target (Prioritized)", color="#D9381E", alpha=0.9, edgecolor="black", linewidth=0.8)
-    bars2 = ax1.bar(x + width/2, c_rates, width, label="Matched Control", color="#4682B4", alpha=0.9, edgecolor="black", linewidth=0.8)
+    err_kw = dict(elinewidth=1.2, ecolor="#333333", capsize=3)
+    bars1 = ax1.bar(
+        x - width/2, t_rates, width,
+        yerr=t_err if has_err else None, error_kw=err_kw,
+        label="Target (Prioritized)", color="#D9381E", alpha=0.9, edgecolor="black", linewidth=0.8
+    )
+    bars2 = ax1.bar(
+        x + width/2, c_rates, width,
+        yerr=c_err if has_err else None, error_kw=err_kw,
+        label="Matched Control", color="#4682B4", alpha=0.9, edgecolor="black", linewidth=0.8
+    )
 
     ax1.set_xlabel("Confidence Stratification Tiers", fontsize=11, fontweight="bold")
     ax1.set_ylabel("Direct Junction Rescue Rate (%)", fontsize=11, fontweight="bold")
@@ -1158,13 +1243,25 @@ def plot_stratification_chart(strat_records: List[Dict], out_prefix: Path, title
     ax1.legend(frameon=True, fontsize=10)
     ax1.grid(axis="y", linestyle="--", alpha=0.5)
 
-    for b in bars1:
+    max_t = max(t_rates) if t_rates else 0
+    top_lim = max(max_t * 1.18, 5.0)
+    ax1.set_ylim(0, top_lim)
+
+    for b, rate in zip(bars1, t_rates):
         h = b.get_height()
         if h > 0:
-            ax1.text(b.get_x() + b.get_width()/2., h + 0.3, f"{h:.1f}%", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
+            ax1.text(b.get_x() + b.get_width()/2., h + top_lim * 0.02, f"{rate:.1f}%", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
 
-    # 2. 富集倍数阶梯折线图 (Panel B)
-    ax2.plot(x, folds, marker="o", color="#2E8B57", linewidth=2.5, markersize=8, label="Enrichment Fold (Target / Control)")
+    # Panel B: Enrichment fold gradient across tiers
+    if any(e > 0.0 for e in fold_err):
+        ax2.errorbar(
+            x, folds, yerr=fold_err, fmt="-o", color="#2E8B57",
+            linewidth=2.5, markersize=8, capsize=3, elinewidth=1.2,
+            label="Enrichment Fold (Target / Control)"
+        )
+    else:
+        ax2.plot(x, folds, marker="o", color="#2E8B57", linewidth=2.5, markersize=8, label="Enrichment Fold (Target / Control)")
+
     ax2.set_xlabel("Confidence Stratification Tiers", fontsize=11, fontweight="bold")
     ax2.set_ylabel("Evidence Enrichment Fold (×)", fontsize=11, fontweight="bold")
     ax2.set_title("B. Evidence Enrichment Gradient", fontsize=12, fontweight="bold")
@@ -1172,6 +1269,9 @@ def plot_stratification_chart(strat_records: List[Dict], out_prefix: Path, title
     ax2.set_xticklabels(labels, rotation=25, ha="right", fontsize=10)
     ax2.grid(True, linestyle="--", alpha=0.5)
     ax2.legend(frameon=True, fontsize=10)
+
+    max_f = max(folds) if folds else 0
+    ax2.set_ylim(0, max_f * 1.22 + 1.0)
 
     for i, f_val in enumerate(folds):
         ax2.annotate(f"{f_val:.1f}×", (x[i], folds[i]), textcoords="offset points", xytext=(0, 8),
@@ -1187,10 +1287,73 @@ def plot_stratification_chart(strat_records: List[Dict], out_prefix: Path, title
     plt.savefig(out_png, dpi=300, bbox_inches="tight")
     plt.savefig(out_pdf, bbox_inches="tight")
     plt.close(fig)
+    return out_png, out_pdf
+
+
+def plot_stratification_from_csv(
+    csv_path: Union[str, Path],
+    out_prefix: Optional[Union[str, Path]] = None,
+    title: Optional[str] = None,
+) -> Optional[Tuple[Path, Path]]:
+    """Render stratification plots directly from an existing summary CSV/TSV file."""
+    csv_file = Path(csv_path).resolve()
+    if not csv_file.exists():
+        print(f"[ERROR] Stratification CSV file does not exist: {csv_file}", file=sys.stderr)
+        return None
+
+    try:
+        sep = "\t" if csv_file.suffix.lower() == ".tsv" else ","
+        df = pd.read_csv(csv_file, sep=sep)
+    except Exception as e:
+        print(f"[ERROR] Failed to read CSV {csv_file}: {e}", file=sys.stderr)
+        return None
+
+    if df.empty:
+        print(f"[WARN] CSV file {csv_file} is empty. Skipping plot.")
+        return None
+
+    strat_records = []
+    for _, row in df.iterrows():
+        tier_str = str(row.get("tier_name") or row.get("tier") or "N/A")
+        t_rate = float(row.get("target_rate_pct", row.get("target_rescue_rate_pct", row.get("mean_target_rate_pct", 0.0))))
+        c_rate = float(row.get("control_rate_pct", row.get("control_rescue_rate_pct", row.get("mean_control_rate_pct", 0.0))))
+        enr = float(row.get("enrichment_fold", row.get("enrichment_fold_matched", row.get("mean_enrichment_fold", 1.0))))
+        
+        t_std = float(row.get("std_target_rate_pct", 0.0)) if "std_target_rate_pct" in row and not pd.isna(row["std_target_rate_pct"]) else 0.0
+        c_std = float(row.get("std_control_rate_pct", 0.0)) if "std_control_rate_pct" in row and not pd.isna(row["std_control_rate_pct"]) else 0.0
+        enr_std = float(row.get("std_enrichment_fold", 0.0)) if "std_enrichment_fold" in row and not pd.isna(row["std_enrichment_fold"]) else 0.0
+
+        strat_records.append({
+            "tier": tier_str,
+            "target_rescue_rate_pct": t_rate,
+            "control_rescue_rate_pct": c_rate,
+            "enrichment_fold_matched": enr,
+            "std_target_rate_pct": t_std,
+            "std_control_rate_pct": c_std,
+            "std_enrichment_fold": enr_std,
+        })
+
+    # Infer output prefix and plot title when omitted
+    if out_prefix is None:
+        name_clean = csv_file.name
+        for suf in ["_stratification_summary.csv", "_stratification_summary.tsv", ".csv", ".tsv"]:
+            if name_clean.endswith(suf):
+                name_clean = name_clean[:-len(suf)]
+                break
+        out_prefix = csv_file.parent / name_clean
+
+    if title is None:
+        stem = Path(out_prefix).name
+        if "cohort" in stem.lower():
+            title = "Cohort Overall: MicroDNA Junction Rescue Stratification"
+        else:
+            title = f"MicroDNA Junction Rescue Stratification ({stem})"
+
+    return plot_stratification_chart(strat_records, Path(out_prefix), title=title)
 
 
 # =====================================================================
-# 7. 单样本接头挽救评测工作流
+# 7. Single-Sample Junction Rescue Workflow
 # =====================================================================
 
 def process_single_sample(
@@ -1222,7 +1385,14 @@ def process_single_sample(
         return None
 
     controls = generate_matched_controls(
-        targets, bam, chrom_lens, seed=args.seed, depth_tol=args.depth_tolerance
+        targets=targets,
+        bam=bam,
+        chrom_lens=chrom_lens,
+        seed=args.seed,
+        depth_tol=args.depth_tolerance,
+        threads=args.threads,
+        reference_file=reference_file,
+        bam_file=bam_file,
     )
 
     sample_out_prefix = output_dir / sample_name
@@ -1265,7 +1435,7 @@ def process_single_sample(
                     f"{j['junction_start']}\t{j['junction_end']}\t{j['circle_len']}\t"
                     f"{j['prim_coords']}\t{j['split_coords']}\t{j['mapq']}\t{j['microhomology_bp']}\n")
 
-    # 计算 Top-K 分层评测
+    # Compute Top-K confidence stratification
     tier_fractions = parse_tier_fractions(getattr(args, "tiers", "0.01,0.05,0.10,0.20,0.50,1.00"))
     stratification_results, metric_used = compute_top_k_stratification(
         target_summary=target_summary,
@@ -1293,7 +1463,8 @@ def process_single_sample(
         for s in stratification_results:
             f.write(",".join(str(s[h]) for h in strat_headers) + "\n")
 
-    if not getattr(args, "no_plot", False) and stratification_results:
+    do_plot = (getattr(args, "task", "all") in ["all", "plot"]) and not getattr(args, "no_plot", False)
+    if do_plot and stratification_results:
         plot_stratification_chart(
             stratification_results,
             sample_out_prefix,
@@ -1378,7 +1549,7 @@ def export_batch_cohort_summary(summary_records: List[Dict], out_dir: Path, args
     if not summary_records:
         return
 
-    # 1. 基础批处理汇总 (不包含嵌套的 stratification 列表)
+    # 1. Cohort-level scalar summary (excluding nested stratification records)
     batch_summary_tsv = out_dir / "batch_rescue_summary.tsv"
     scalar_headers = [k for k in summary_records[0].keys() if k != "stratification"]
     with open(batch_summary_tsv, "w", encoding="utf-8") as f:
@@ -1397,7 +1568,7 @@ def export_batch_cohort_summary(summary_records: List[Dict], out_dir: Path, args
     print("=" * 95)
     print(f"[+] Master summary report saved to: {batch_summary_tsv}\n")
 
-    # 2. 检查是否有分层数据
+    # 2. Aggregate cohort-level Top-K stratification metrics
     samples_with_strat = [r for r in summary_records if "stratification" in r and r["stratification"]]
     if not samples_with_strat:
         return
@@ -1488,7 +1659,8 @@ def export_batch_cohort_summary(summary_records: List[Dict], out_dir: Path, args
     print(f"[+] Cohort stratification summary saved to: {cohort_tsv}")
     print(f"[+] Cohort stratification CSV saved to:     {cohort_csv}\n")
 
-    if not getattr(args, "no_plot", False) and cohort_strat:
+    do_plot = (getattr(args, "task", "all") in ["all", "plot"]) and not getattr(args, "no_plot", False)
+    if do_plot and cohort_strat:
         cohort_prefix = out_dir / "cohort_overall"
         plot_stratification_chart(
             cohort_strat,
@@ -1498,11 +1670,49 @@ def export_batch_cohort_summary(summary_records: List[Dict], out_dir: Path, args
 
 
 # =====================================================================
-# 7. 全流程自动化总控 (Main Entry)
+# 8. CLI Entry Point
 # =====================================================================
 
 def main():
     args = parse_args()
+
+    # Pure plotting mode skips reference index validation and BAM scanning
+    if args.task == "plot":
+        plotted_count = 0
+        csv_list = []
+        if args.strat_csv:
+            csv_list.append(Path(args.strat_csv))
+        if args.cohort_csv:
+            csv_list.append(Path(args.cohort_csv))
+
+        search_dir = args.plot_dir or (args.output_dir if (not args.strat_csv and not args.cohort_csv) else None)
+        if search_dir:
+            s_dir = Path(search_dir).resolve()
+            if s_dir.exists():
+                for p in sorted(s_dir.glob("*_stratification_summary.csv")):
+                    if p not in csv_list:
+                        csv_list.append(p)
+                for p in sorted(s_dir.glob("*_stratification_summary.tsv")):
+                    if p not in csv_list:
+                        csv_list.append(p)
+
+        if not csv_list:
+            print("[ERROR] '--task plot' specified but no stratification CSV/TSV found. "
+                  "Please provide '--strat-csv', '--cohort-csv', or '--plot-dir'.", file=sys.stderr)
+            sys.exit(1)
+
+        print(f"\n[*] Pure Plotting Mode (--task plot): Found {len(csv_list)} stratification summary file(s) to render.")
+        for csv_path in csv_list:
+            print(f"  -> Rendering chart for: {csv_path.name}")
+            res = plot_stratification_from_csv(csv_path)
+            if res:
+                png_path, pdf_path = res
+                print(f"     [+] PNG: {png_path}")
+                print(f"     [+] PDF: {pdf_path}")
+                plotted_count += 1
+        print(f"[+] Successfully generated figures for {plotted_count} stratification report(s).\n")
+        return
+
     ref_path = Path(args.reference).resolve()
     out_dir = Path(args.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1510,7 +1720,7 @@ def main():
 
     ensure_reference_indices(ref_path)
 
-    # 模式 A: 单 BAM 显式指定模式 (-b sample.bam)
+    # Mode A: Single BAM file (-b sample.bam)
     if args.bam is not None:
         bam_file = Path(args.bam).resolve()
         if not bam_file.exists():
@@ -1528,7 +1738,7 @@ def main():
         process_single_sample(sample_name, bam_file, target_bed, ref_path, out_dir, args)
         return
 
-    # 模式 B: BAM 文件夹批量处理模式 (--bam-dir <dir>)
+    # Mode B: Batch BAM directory (--bam-dir <dir>)
     if args.bam_dir is not None and not args.auto:
         bams_dir = Path(args.bam_dir).resolve()
         if not bams_dir.exists():
@@ -1571,7 +1781,7 @@ def main():
             export_batch_cohort_summary(summary_records, out_dir, args)
         return
 
-    # 模式 C: 自动扫描 FASTQ 并比对
+    # Mode C: Automated paired-end FASTQ discovery and BWA alignment
     input_dir = Path(args.input_dir).resolve()
     bam_dir = out_dir / "bwa_bams"
     bam_dir.mkdir(parents=True, exist_ok=True)

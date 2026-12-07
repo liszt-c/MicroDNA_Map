@@ -1,20 +1,13 @@
-"""
-src/model.py - ResNet with Self-Attention (1D DNA 序列分类)
+"""ResNet-ConvSA 1D sequence classifier for microDNA identification.
 
-结构 (输入 400bp):
+Architecture (400 bp input):
   Input:  (B, 4, 400)
   Conv1:  (B, LAYER_SIZE, 400)
-  Layer1 (stride=1) + SelfAttention: (B, LAYER_SIZE, 400)
-  Layer2 (stride=2) + SelfAttention: (B, LAYER_SIZE*2, 200)
-  Layer3 (stride=2) + SelfAttention: (B, LAYER_SIZE*4, 100)
-  AvgPool1d(5):                      (B, LAYER_SIZE*4, 20)
-  Flatten:                           (B, LAYER_SIZE*4*20)
-  Heads: Linear -> Linear -> Linear(num_classes)
-
-消融实验安全改动:
-  - SelfAttention 内部通道数 max(1, in_channels // SCALING), 防止 LAYER_SIZE 过小时除零
-  - Head 隐藏层维度 max(1, ...), 防止退化
-  - MultiheadAttention 仅在 embed_dim >= num_heads 时创建, 否则置 None
+  Stage1 (stride=1) + ConvSA: (B, LAYER_SIZE, 400)
+  Stage2 (stride=2) + ConvSA: (B, LAYER_SIZE*2, 200)
+  Stage3 (stride=2) + ConvSA: (B, LAYER_SIZE*4, 100)
+  AvgPool1d(5):               (B, LAYER_SIZE*4, 20)
+  Flatten -> 3-layer MLP:     (B, num_classes)
 """
 import torch
 import torch.nn as nn
@@ -31,7 +24,7 @@ SCALING = 4
 class SelfAttention(nn.Module):
     def __init__(self, in_channels):
         super(SelfAttention, self).__init__()
-        # 保护: LAYER_SIZE 过小时 in_channels // SCALING 可能为 0
+        # Guard against zero inner channels when layer_size is very small during ablation
         inner_channels = max(1, in_channels // SCALING)
         self.query_conv = nn.Conv1d(in_channels, inner_channels, kernel_size=1)
         self.key_conv = nn.Conv1d(in_channels, inner_channels, kernel_size=1)
@@ -80,9 +73,7 @@ class BasicBlock(nn.Module):
 class ResNetSelfAttention(nn.Module):
     def __init__(self, block=BasicBlock, num_blocks=(2, 2, 2),
                  num_classes=NUM_CLASS, layer_size=LAYER_SIZE):
-        """
-        :param layer_size: 基础通道数, 支持消融实验动态调整
-        """
+        """Initialize ResNet-ConvSA with configurable base channel width."""
         super(ResNetSelfAttention, self).__init__()
         self.layer_size = layer_size
         self.in_planes = layer_size
@@ -99,11 +90,11 @@ class ResNetSelfAttention(nn.Module):
             nn.AvgPool1d(kernel_size=POOLING_KERNEL)
         )
 
-        # 两层 stride=2 下采样 + AvgPool: 400 / 2 / 2 / 5 = 20
+        # Two stride=2 downsampling stages + AvgPool1d(5): 400 / 2 / 2 / 5 = 20
         pool_out_len = SEQUENCE_LENGTH // 4 // POOLING_KERNEL       # = 20
         linear_input_size = layer_size * 4 * pool_out_len
 
-        # 保护: 防止 LAYER_SIZE 过小时隐藏层退化为 0
+        # Guard against degenerate zero-width hidden layers at very small layer_size
         hidden1 = max(1, linear_input_size // 20)
         hidden2 = max(1, linear_input_size // 160)
 
@@ -115,20 +106,6 @@ class ResNetSelfAttention(nn.Module):
             nn.Linear(hidden2, num_classes)
         )
 
-        # MultiheadAttention: 仅在维度合法时创建 
-        # 早期项目残留代码, 当前 forward 未使用
-        # 若未来启用, 需同步修改 forward() 并重新验证
-        # 注释以防增加显存
-        '''
-        mha_embed_dim = layer_size * 4
-        mha_num_heads = 8
-        if mha_embed_dim >= mha_num_heads and mha_embed_dim % mha_num_heads == 0:
-            self.multihead_attn = nn.MultiheadAttention(
-                embed_dim=mha_embed_dim, num_heads=mha_num_heads, batch_first=True
-            )
-        else:
-            self.multihead_attn = None
-        '''
         self.multihead_attn = None
 
     def _make_layer(self, block, planes, num_blocks, stride):

@@ -1,6 +1,4 @@
-"""
-src/pipeline/cnvkit_pipeline.py - CNVkit 分析流程封装
-"""
+"""CNVkit macro-scale copy-number pre-screening pipeline baseline."""
 import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -47,7 +45,7 @@ class CNVKitPipeline:
         ensure_faidx(self.ref_genome, SAMTOOLS)
 
     def build_index(self):
-        """构建 BWA 索引 (若缺失)"""
+        """Build BWA index files for the reference genome if missing."""
         if check_bwa_index(self.ref_genome):
             logger.debug(f"BWA index already exists for {self.ref_genome.name}, skip building.")
             self._index_checked = True
@@ -65,7 +63,7 @@ class CNVKitPipeline:
         threads: int = 8,
         force_align: bool = False,
     ) -> Path:
-        """FASTQ -> BWA-MEM 流式比对并管道排序输出 BAM"""
+        """Align paired-end FASTQ reads with BWA-MEM and stream-sort to BAM."""
         fastq1, fastq2 = Path(fastq1), Path(fastq2)
         bam_file = self.output_dir / f"{sample_name}.bam"
 
@@ -187,7 +185,7 @@ class CNVKitPipeline:
         return candidates
 
     def extract_sequences(self, candidates: List[Dict], output_fa: Path) -> int:
-        """基于 pysam.FastaFile 高性能安全提取序列"""
+        """Extract candidate segment sequences cleanly using pysam.FastaFile."""
         output_fa = Path(output_fa)
         if not candidates:
             logger.warning("No candidates to extract; writing empty FASTA.")
@@ -252,7 +250,7 @@ class CNVKitPipeline:
         return rows
 
     def cleanup_sample(self, sample_name: str, keep_bam: bool = False):
-        """删除单个样本的临时文件 (保留 .call.cns 与 .cns)"""
+        """Remove intermediate per-sample files while preserving .call.cns and .cns."""
         patterns = [
             f"{sample_name}.sam", f"{sample_name}.cnr",
             f"{sample_name}_candidates.fa",

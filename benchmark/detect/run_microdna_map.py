@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-run_microdna_map.py
-===================
+benchmark/detect/run_microdna_map.py - Benchmark wrapper for MicroDNA Map
 
-封装 MicroDNA Map v2.0 对 WGS / Circle-seq spike-in 数据的检测流程。
+Description:
+  Wraps MicroDNA Map detection for WGS and Circle-seq simulation datasets, supporting both
+  the MicroScan (micro_coverage) micro-scale local coverage screening pipeline and the
+  classical CNVkit macro-CNV pipeline, outputting standardized BED results for evaluation.
 
-支持双后端模式:
-  - --pipeline micro_coverage (默认推荐: 自研微尺度局部覆盖度分析)
-  - --pipeline cnvkit (基线对照: 原生 CNVkit 流程)
+Usage:
+  python benchmark/detect/run_microdna_map.py \
+      --r1 benchmark/results_real/wgs/cn5/wgs_5x_R1.fastq \
+      --r2 benchmark/results_real/wgs/cn5/wgs_5x_R2.fastq \
+      --reference refs/hg19.fa \
+      --output_dir benchmark/results_real/detect/microdna_map/cn5 \
+      --model_path models/best_model.pth \
+      --pipeline micro_coverage \
+      --fold_change 1.15 \
+      --threads 8
 """
 
 from __future__ import annotations
@@ -19,7 +28,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BENCHMARK_DIR = Path(__file__).resolve().parents[1]
@@ -27,6 +36,7 @@ BENCHMARK_DIR = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from config import DEFAULT_MICRO_FOLD_CHANGE
 from src.pipeline import get_pipeline
 
 DEFAULT_OUTPUT_DIR = BENCHMARK_DIR / "results" / "detect" / "microdna_map"
@@ -43,35 +53,35 @@ def run_cmd(cmd: list, cwd: Optional[Path] = None, check: bool = True) -> int:
     print(f"[CMD] {' '.join(map(str, cmd))}")
     result = subprocess.run(cmd, cwd=str(cwd) if cwd else None, check=False)
     if check and result.returncode != 0:
-        raise RuntimeError(f"命令失败: {' '.join(map(str, cmd))}")
+        raise RuntimeError(f"Command failed: {' '.join(map(str, cmd))}")
     return result.returncode
 
 
 def check_bwa_index(reference: Path) -> bool:
-    """检查 BWA 索引文件是否齐全"""
+    """Check whether all BWA index files exist."""
     bwa_exts = [".amb", ".ann", ".bwt", ".pac", ".sa"]
     return all(Path(str(reference) + ext).exists() and Path(str(reference) + ext).stat().st_size > 0 for ext in bwa_exts)
 
 
 def build_bwa_index(reference: Path) -> None:
-    """若 BWA 索引缺失则构建"""
+    """Build BWA index if missing."""
     if check_bwa_index(reference):
-        print(f"[INFO] BWA 索引已存在: {reference}")
+        print(f"[INFO] BWA index already exists: {reference}")
         return
-    print(f"[INFO] 构建 BWA 索引: {reference}")
+    print(f"[INFO] Building BWA index: {reference}")
     run_cmd(["bwa", "index", str(reference)], check=True)
 
 
 def align_and_sort_reads(r1: Path, r2: Path, reference: Path, output_bam: Path, threads: int) -> None:
-    print(f"[INFO] BWA-MEM 比对 reads: {r1.name} & {r2.name}")
+    print(f"[INFO] Aligning reads with BWA-MEM: {r1.name} & {r2.name}")
     cmd = (
         f"bwa mem -t {threads} {reference} {r1} {r2} | "
         f"samtools sort -@{threads} -o {output_bam}"
     )
     ret = subprocess.run(cmd, shell=True, executable="/bin/bash", capture_output=True, text=True)
     if ret.returncode != 0:
-        raise RuntimeError(f"BWA 比对失败:\n{ret.stderr}")
-    print(f"[INFO] 比对并排序完成: {output_bam}")
+        raise RuntimeError(f"BWA alignment failed:\n{ret.stderr}")
+    print(f"[INFO] Alignment and sorting completed: {output_bam}")
 
 
 def index_bam(bam_path: Path, threads: int) -> None:
@@ -79,12 +89,12 @@ def index_bam(bam_path: Path, threads: int) -> None:
 
 
 def create_sub_reference(orig_cnn: Path, allowed_chroms: set, output_dir: Path) -> Path:
-    """CNVkit 模式专用: 裁剪 .cnn 以匹配模拟染色体子集"""
+    """Subset .cnn reference file for CNVkit mode to match simulated target chromosomes."""
     sub_cnn_path = output_dir / "sub_reference.cnn"
     if not orig_cnn.exists():
         raise FileNotFoundError(f"Original .cnn not found: {orig_cnn}")
 
-    print(f"[INFO] 正在裁剪 CNVkit 参考基线以匹配局部 WGS 模拟 (保留染色体: {allowed_chroms})...")
+    print(f"[INFO] Subsetting CNVkit reference baseline to match target chromosomes ({allowed_chroms})...")
     with open(orig_cnn, "r", encoding="utf-8") as fin, open(sub_cnn_path, "w", encoding="utf-8") as fout:
         header = fin.readline()
         fout.write(header)
@@ -97,7 +107,7 @@ def create_sub_reference(orig_cnn: Path, allowed_chroms: set, output_dir: Path) 
                 fout.write(line)
                 kept += 1
 
-    print(f"[INFO] 基线裁剪完成，保留了 {kept} 个 Reference Bins -> {sub_cnn_path.name}")
+    print(f"[INFO] Baseline subsetting complete; kept {kept} reference bins -> {sub_cnn_path.name}")
     return sub_cnn_path
 
 
@@ -110,7 +120,7 @@ def run_cnvkit(bam_path: Path, cnvkit_reference: Path, output_dir: Path, threads
 
     cnr_files = list(output_dir.glob("*.cnr"))
     if not cnr_files:
-        raise FileNotFoundError("CNVkit batch 未生成 .cnr 文件")
+        raise FileNotFoundError("CNVkit batch did not generate a .cnr file")
     cnr_file = cnr_files[0]
 
     result_cns = output_dir / "result.cns"
@@ -128,7 +138,7 @@ def extract_cnv_regions_fasta(
     min_length: int = 150,
     allowed_chroms: Optional[set] = None,
 ) -> int:
-    """CNVkit 模式专用序列提取"""
+    """Extract candidate sequences for CNVkit mode."""
     output_fa.parent.mkdir(parents=True, exist_ok=True)
     if not (reference_fasta.parent / (reference_fasta.name + ".fai")).exists():
         run_cmd(["samtools", "faidx", str(reference_fasta)], check=True)
@@ -182,14 +192,14 @@ def extract_cnv_regions_fasta(
                 fout.write(seq[i : i + 70] + "\n")
             written += 1
 
-    print(f"[INFO] 提取了 {written} 个候选区域序列 -> {output_fa.name}")
+    print(f"[INFO] Extracted {written} candidate region sequences -> {output_fa.name}")
     return written
 
 
 def run_microdna_predict(input_fa: Path, model_path: Path, limit: str, output_dir: Path) -> Optional[Path]:
     predict_script = PROJECT_ROOT / "scripts" / "predict.py"
     if not predict_script.exists():
-        raise FileNotFoundError(f"找不到 predict.py: {predict_script}")
+        raise FileNotFoundError(f"predict.py not found: {predict_script}")
 
     predict_output = output_dir / "predict_results"
     predict_output.mkdir(parents=True, exist_ok=True)
@@ -208,14 +218,14 @@ def run_microdna_predict(input_fa: Path, model_path: Path, limit: str, output_di
     elapsed = time.time() - start
 
     if result.returncode != 0:
-        print("[ERROR] MicroDNA Map predict.py 执行失败")
+        print("[ERROR] MicroDNA Map predict.py execution failed")
         return None
 
-    print(f"[INFO] MicroDNA Map 预测完成, 耗时 {elapsed:.2f}s")
+    print(f"[INFO] MicroDNA Map prediction completed in {elapsed:.2f}s")
 
     bed_files = list(predict_output.glob("*.bed"))
     if not bed_files:
-        print("[WARN] predict.py 未生成任何 BED 文件")
+        print("[WARN] predict.py did not generate any BED files")
         return None
 
     if len(bed_files) == 1:
@@ -243,7 +253,7 @@ def merge_bed_to_standard(input_bed: Path, output_bed: Path) -> int:
                 chrom, start, end = parts[0], parts[1], parts[2]
                 fout.write(f"{chrom}\t{start}\t{end}\tmicrodna_{count}\t1.0\n")
                 count += 1
-    print(f"[INFO] 标准化 BED 完成, 共 {count} 条记录 -> {output_bed.name}")
+    print(f"[INFO] Standardized BED complete ({count} records) -> {output_bed.name}")
     return count
 
 
@@ -258,20 +268,20 @@ def run_microdna_map(
     cnvkit_reference: Optional[Path] = None,
     allowed_chroms: Optional[set] = None,
     pipeline_type: str = "micro_coverage",
-    fold_change: float = 1.3,
+    fold_change: float = DEFAULT_MICRO_FOLD_CHANGE,
 ) -> Path:
     output_dir.mkdir(parents=True, exist_ok=True)
     log_file = output_dir / "microdna_map.log"
     total_start = time.time()
 
-    # 1. 统一构建并检查 BWA 索引
+    # 1. Check or build BWA index
     build_bwa_index(reference)
 
     bam_path = output_dir / "aligned.sorted.bam"
     align_and_sort_reads(r1, r2, reference, bam_path, threads)
     index_bam(bam_path, threads)
 
-    # 2. 候选区域生成
+    # 2. Candidate region screening
     candidates_fa = output_dir / "candidates.fa"
 
     if pipeline_type == "micro_coverage":
@@ -290,13 +300,12 @@ def run_microdna_map(
         candidates = logger_pipe.extract_candidates(result_call, min_size=150, sample_name="spikein")
         n_extracted = logger_pipe.extract_sequences(candidates, candidates_fa)
     else:
-        # CNVkit 模式
         cnvkit_dir = output_dir / "cnvkit"
         cnvkit_dir.mkdir(parents=True, exist_ok=True)
         if cnvkit_reference is None:
             cnvkit_reference = PROJECT_ROOT / "refs" / "cnvkit_ref.cnn"
             if not cnvkit_reference.exists():
-                raise FileNotFoundError(f"未提供 CNVkit 参考文件: {cnvkit_reference}")
+                raise FileNotFoundError(f"CNVkit reference file not found: {cnvkit_reference}")
 
         active_reference = cnvkit_reference
         if allowed_chroms is not None and len(allowed_chroms) > 0:
@@ -312,24 +321,24 @@ def run_microdna_map(
         final_bed.write_text("")
         return final_bed
 
-    # 3. 滑窗识别
+    # 3. Cascaded sliding-window classification
     pred_bed = run_microdna_predict(candidates_fa, model_path, limit, output_dir)
     if pred_bed is None:
         final_bed.write_text("")
         return final_bed
 
-    # 4. 转为标准 BED
+    # 4. Convert to standardized BED
     merge_bed_to_standard(pred_bed, final_bed)
 
     elapsed = time.time() - total_start
     with open(log_file, "a", encoding="utf-8") as log:
-        log.write(f"Pipeline: {pipeline_type}, Total time: {elapsed:.2f}s\n")
-    print(f"[INFO] 全部流程完成, 总耗时 {elapsed:.2f} 秒")
+        log.write(f"Pipeline: {pipeline_type}, fold_change: {fold_change}, Total time: {elapsed:.2f}s\n")
+    print(f"[INFO] Full pipeline completed in {elapsed:.2f}s")
     return final_bed
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="MicroDNA Map v2.0 检测封装")
+    parser = argparse.ArgumentParser(description="MicroDNA Map detection benchmark wrapper")
     parser.add_argument("--r1", required=True, type=Path)
     parser.add_argument("--r2", required=True, type=Path)
     parser.add_argument("--reference", required=True, type=Path)
@@ -338,14 +347,19 @@ def main() -> None:
     parser.add_argument("--limit", type=str, default=DEFAULT_LIMIT)
     parser.add_argument("--threads", type=int, default=DEFAULT_THREADS)
     parser.add_argument("--cnvkit_reference", type=Path, default=None)
-    parser.add_argument("--allowed_chroms", type=str, default=None, help="逗号分隔的合法染色体列表")
+    parser.add_argument("--allowed_chroms", type=str, default=None, help="Comma-separated list of allowed chromosomes")
     parser.add_argument(
         "--pipeline",
         choices=["micro_coverage", "cnvkit"],
         default="micro_coverage",
-        help="初筛所用的管线后端: micro_coverage (默认) 或 cnvkit",
+        help="Screening pipeline backend: micro_coverage (default) or cnvkit",
     )
-    parser.add_argument("--fold_change", type=float, default=1.3, help="微尺度分析富集倍数阈值")
+    parser.add_argument(
+        "--fold_change",
+        type=float,
+        default=DEFAULT_MICRO_FOLD_CHANGE,
+        help="Local fold-change enrichment threshold for micro_coverage screening",
+    )
     args = parser.parse_args()
 
     required_tools = ["bwa", "samtools"]
@@ -354,15 +368,15 @@ def main() -> None:
 
     for tool in required_tools:
         if not check_tool(tool):
-            print(f"[ERROR] 缺少必要工具: {tool}", file=sys.stderr)
+            print(f"[ERROR] Required executable missing: {tool}", file=sys.stderr)
             sys.exit(1)
 
     if not args.r1.exists() or not args.r2.exists() or not args.reference.exists():
-        print("[ERROR] 输入文件不存在", file=sys.stderr)
+        print("[ERROR] Input file(s) not found", file=sys.stderr)
         sys.exit(1)
 
     if not args.model_path.exists():
-        print(f"[ERROR] 模型文件不存在: {args.model_path}", file=sys.stderr)
+        print(f"[ERROR] Model checkpoint not found: {args.model_path}", file=sys.stderr)
         sys.exit(1)
 
     allowed_chroms = set(c.strip() for c in args.allowed_chroms.split(",")) if args.allowed_chroms else None
@@ -381,7 +395,7 @@ def main() -> None:
             pipeline_type=args.pipeline,
             fold_change=args.fold_change,
         )
-        print(f"[INFO] 检测完成, BED: {bed}")
+        print(f"[INFO] Detection completed, BED: {bed}")
     except Exception as e:
         print(f"[ERROR] {e}", file=sys.stderr)
         sys.exit(1)

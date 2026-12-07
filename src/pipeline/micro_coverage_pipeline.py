@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-src/pipeline/micro_coverage_pipeline.py - 微尺度局部覆盖度分析流程
-
-"""
+"""MicroScan micro-scale read-depth pre-screening pipeline."""
 
 import math
 import subprocess
@@ -45,7 +42,7 @@ CALL_CNS_REQUIRED_COLS = ("chromosome", "start", "end", "log2")
 
 
 class MicroCoveragePipeline:
-    """微尺度局部覆盖度分析类"""
+    """Micro-scale read-depth pre-scanner (MicroScan) for focal candidate extraction."""
 
     def __init__(
         self,
@@ -91,7 +88,7 @@ class MicroCoveragePipeline:
         self._gc_cache: Dict[str, np.ndarray] = {}
 
     def get_parameter_dict(self) -> Dict[str, str]:
-        """返回关键分析参数字典，用于版本与缓存比对"""
+        """Return key parameters used for .call.cns cache validation."""
         return {
             "window_size": str(self.window_size),
             "step_size": str(self.step_size),
@@ -101,7 +98,7 @@ class MicroCoveragePipeline:
         }
 
     def build_index(self) -> None:
-        """构建 BWA 索引 (若缺失)"""
+        """Build BWA index files if missing."""
         if check_bwa_index(self.ref_genome):
             logger.debug(f"BWA index already exists for {self.ref_genome.name}, skip building.")
             self._index_checked = True
@@ -119,7 +116,7 @@ class MicroCoveragePipeline:
         threads: int = 8,
         force_align: bool = False,
     ) -> Path:
-        """FASTQ -> BWA-MEM 流式比对并管道排序输出 BAM (支持复用已存在的有效 BAM 与索引)"""
+        """Align paired-end FASTQs with BWA-MEM and stream-sort to BAM (reusing valid cached BAMs)."""
         fastq1, fastq2 = Path(fastq1), Path(fastq2)
         bam_file = self.output_dir / f"{sample_name}.bam"
 
@@ -159,16 +156,16 @@ class MicroCoveragePipeline:
             seq = fa.fetch(chrom, 0, chrom_len).upper()
 
         atomic_bins = int(math.ceil(chrom_len / self.step_size))
-        atomic_gc = np.zeros(atomic_bins, dtype=np.int32)
-        atomic_len = np.zeros(atomic_bins, dtype=np.int32)
-
-        for i in range(atomic_bins):
-            st = i * self.step_size
-            en = min(st + self.step_size, chrom_len)
-            sub = seq[st:en]
-            atomic_len[i] = len(sub)
-            if len(sub) > 0:
-                atomic_gc[i] = sub.count("G") + sub.count("C")
+        # Vectorized atomic-bin GC counting avoids millions of Python string slices across whole genomes
+        seq_bytes = np.frombuffer(seq.encode('ascii', errors='replace'), dtype=np.uint8)
+        is_gc = (seq_bytes == 71) | (seq_bytes == 67)  # ord('G')=71, ord('C')=67
+        pad_len = atomic_bins * self.step_size - chrom_len
+        if pad_len > 0:
+            is_gc = np.pad(is_gc, (0, pad_len), constant_values=False)
+        atomic_gc = is_gc.reshape(atomic_bins, self.step_size).sum(axis=1, dtype=np.int32)
+        atomic_len = np.full(atomic_bins, self.step_size, dtype=np.int32)
+        if pad_len > 0:
+            atomic_len[-1] = self.step_size - pad_len
 
         bins_per_win = max(1, self.window_size // self.step_size)
         if bins_per_win == 1:
@@ -266,12 +263,12 @@ class MicroCoveragePipeline:
         logger.info(
             f"[{sample_name}] Running enhanced micro-scale coverage profiling "
             f"(window={self.window_size}bp, step={self.step_size}bp, "
-            f"fold_change={self.fold_change}, exempt_fc={self.exempt_fold_change})..."
+            f"fold_change={self.fold_change}, exempt_fc={self.exempt_fold_change}, threads={threads})..."
         )
 
         raw_candidates: List[Tuple[str, int, int, float]] = []
 
-        with pysam.AlignmentFile(str(bam_file), "rb") as bam:
+        with pysam.AlignmentFile(str(bam_file), "rb", threads=max(1, threads)) as bam:
             references = list(bam.references)
             lengths = list(bam.lengths)
 
@@ -286,9 +283,8 @@ class MicroCoveragePipeline:
 
                 try:
                     for read in bam.fetch(chrom):
-                        # 核心防重复加权保障: 排除 unmapped, duplicate, secondary 和 supplementary
-                        # 仅保留主比对 (Primary Alignment)，由于 BWA-MEM 会软剪切嵌合接头，
-                        # 主比对不仅质量值 MAPQ 高，且精确记录参考基因组匹配跨度 (reference_end - reference_start)
+                        # Retain only primary, non-duplicate alignments with MAPQ >= 20 to avoid
+                        # inflating depth from chimeric supplementary records or PCR duplicates.
                         if (
                             read.is_unmapped
                             or read.is_duplicate
@@ -431,7 +427,7 @@ class MicroCoveragePipeline:
         candidates = []
         n_total = 0
 
-        # 原生 Python 逐行解析，杜绝内存广播错误
+        # Line-by-line parsing avoids excessive memory allocation on large .call.cns files
         with open(call_cns, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()

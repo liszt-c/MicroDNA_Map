@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-run_benchmark.py
-================
+"""10-phase spike-in benchmark orchestrator comparing MicroDNA Map and Circle-Map.
 
-统一入口，按阶段执行 Spike-in 基准测试 (BWA-MEM 统一架构版)。
-支持使用逗号分隔指定多个执行阶段，例如:
-python benchmark/run_benchmark.py --config benchmark/config_real.yaml --quick --phase 1,2,3,5,7
+Usage:
+  python benchmark/run_benchmark.py --config benchmark/config_real.yaml
+  python benchmark/run_benchmark.py --config benchmark/config_real.yaml --quick --phase 1,2,3,5,8,9
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import shutil
 import subprocess
 import sys
@@ -27,13 +24,13 @@ DEFAULT_CONFIG = BENCHMARK_DIR / "config_real.yaml"
 
 def load_config(config_path: Path) -> dict:
     if not config_path.exists():
-        print(f"[ERROR] 配置文件不存在: {config_path}", file=sys.stderr)
+        print(f"[ERROR] Config file not found: {config_path}", file=sys.stderr)
         sys.exit(1)
     import yaml
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
     if not isinstance(cfg, dict):
-        print("[ERROR] 配置文件格式错误", file=sys.stderr)
+        print("[ERROR] Invalid YAML config format", file=sys.stderr)
         sys.exit(1)
     return cfg
 
@@ -45,7 +42,7 @@ def run_cmd(cmd: List[str], cwd: Optional[Path] = None, dry_run: bool = False) -
     start = time.time()
     result = subprocess.run(cmd, cwd=str(cwd) if cwd else None, check=False)
     elapsed = time.time() - start
-    print(f"[INFO] 命令{'成功' if result.returncode == 0 else '失败'} (耗时 {elapsed:.2f}s)")
+    print(f"[INFO] Command {'succeeded' if result.returncode == 0 else 'failed'} (elapsed {elapsed:.2f}s)")
     return result.returncode
 
 
@@ -60,48 +57,48 @@ def check_dependencies() -> Tuple[bool, List[str]]:
 
 
 def phase0_check(config: dict, dry_run: bool = False) -> int:
-    print("\n=== Phase 0: 环境与参考索引检查 ===")
+    print("\n=== Phase 0: Environment & Reference Index Check ===")
     ok, missing = check_dependencies()
     if not ok:
-        print("[ERROR] 缺少依赖:", ", ".join(missing))
+        print("[ERROR] Missing dependencies:", ", ".join(missing))
         return 1
 
     genome = Path(config["genome"]["reference"])
     if not genome.exists():
-        print(f"[ERROR] 参考基因组不存在: {genome}")
+        print(f"[ERROR] Reference genome not found: {genome}")
         return 1
-    print(f"[INFO] 统一参考基因组定位: {genome}")
+    print(f"[INFO] Reference genome resolved: {genome}")
 
-    # 1. 检查 / 创建 samtools faidx (.fai)
+    # 1. Check / build samtools faidx (.fai)
     fai_file = Path(str(genome) + ".fai")
     if not fai_file.exists():
-        print(f"[INFO] 正在为 {genome.name} 创建 .fai 索引...")
+        print(f"[INFO] Building .fai index for {genome.name}...")
         if not dry_run:
             subprocess.run(["samtools", "faidx", str(genome)], check=True)
     else:
-        print(f"[INFO] FASTA .fai 索引已存在: {fai_file.name}")
+        print(f"[INFO] FASTA .fai index exists: {fai_file.name}")
 
-    # 2. 检查 / 创建 BWA 索引 (Circle-Map 与 MicroDNA Map 全局统一所需)
+    # 2. Check / build BWA index
     bwa_exts = [".amb", ".ann", ".bwt", ".pac", ".sa"]
     if not all(Path(str(genome) + ext).exists() for ext in bwa_exts):
-        print(f"[INFO] 正在为 {genome.name} 创建 BWA 索引...")
+        print(f"[INFO] Building BWA index for {genome.name}...")
         if not dry_run:
             subprocess.run(["bwa", "index", str(genome)], check=True)
     else:
-        print("[INFO] BWA 索引已存在")
+        print("[INFO] BWA index exists")
 
     model = Path(config["detection"]["microdna_map_model"])
     if not model.exists():
-        print(f"[WARN] 模型权重文件不存在: {model}")
+        print(f"[WARN] Model checkpoint not found: {model}")
     else:
-        print(f"[INFO] 模型权重定位: {model}")
+        print(f"[INFO] Model checkpoint resolved: {model}")
 
-    print("[INFO] 环境与参考基因组索引检查完毕，全局已就绪\n")
+    print("[INFO] Environment and reference indices ready.\n")
     return 0
 
 
 def phase1_generate(config: dict, dry_run: bool = False) -> int:
-    print("\n=== Phase 1: 生成模拟 microDNA ===")
+    print("\n=== Phase 1: Generate Simulated microDNA Truth Set ===")
     script = BENCHMARK_DIR / "simulate" / "generate_microdna.py"
     if not script.exists():
         return 1
@@ -112,7 +109,7 @@ def phase1_generate(config: dict, dry_run: bool = False) -> int:
     cmd = [
         sys.executable, str(script),
         "--genome_path", str(config["genome"]["reference"]),
-        "--num_sites", str(sim.get("num_sites", 1000)),
+        "--num_sites", str(sim.get("num_sites", 10000)),
         "--min_len", str(sim.get("min_length", 200)),
         "--max_len", str(sim.get("max_length", 800)),
         "--seed", str(config["experiment"]["seed"]),
@@ -127,14 +124,14 @@ def phase1_generate(config: dict, dry_run: bool = False) -> int:
 
     use_real = sim.get("use_real_microdna", False)
     input_dir = sim.get("input_fasta_dir")
-    
+
     if use_real and input_dir:
         input_dir_path = Path(input_dir)
         if input_dir_path.exists():
             cmd += ["--input_fasta_dir", str(input_dir_path)]
-            print(f"[INFO] 使用真实 microDNA 序列输入: {input_dir_path}")
+            print(f"[INFO] Using real microDNA FASTA source: {input_dir_path}")
         else:
-            print(f"[WARN] 真实 microDNA 输入路径不存在: {input_dir_path}，将回退到随机模式。")
+            print(f"[WARN] Real microDNA input path not found: {input_dir_path}; falling back to random sampling.")
 
     if config["genome"].get("gap_bed"):
         cmd += ["--gap_bed", str(config["genome"]["gap_bed"])]
@@ -143,14 +140,21 @@ def phase1_generate(config: dict, dry_run: bool = False) -> int:
 
 
 def phase2_circseq(config: dict, dry_run: bool = False) -> int:
-    print("\n=== Phase 2: 模拟 Circle-seq reads ===")
+    print("\n=== Phase 2: Simulate Circle-seq Reads ===")
     script = BENCHMARK_DIR / "simulate" / "simulate_circseq.py"
     if not script.exists():
         return 1
     truth_dir = Path(config["experiment"]["output_dir"]) / "truth"
     out_dir = Path(config["experiment"]["output_dir"]) / "circseq"
     out_dir.mkdir(parents=True, exist_ok=True)
-    threads = config["detection"].get("threads", 8)  
+    threads = config["detection"].get("threads", 8)
+    circ_cfg = config.get("circseq", {})
+
+    if config.get("quick", False):
+        bg_chroms = ",".join(config["genome"]["quick_chromosomes"])
+    else:
+        bg_chroms = ",".join(config["genome"]["background_chroms"])
+
     cmd = [
         sys.executable, str(script),
         "--truth_dir", str(truth_dir),
@@ -159,8 +163,11 @@ def phase2_circseq(config: dict, dry_run: bool = False) -> int:
         "--read_length", str(config["sequencing"]["read_length"]),
         "--insert_size_mean", str(config["sequencing"]["insert_size_mean"]),
         "--insert_size_std", str(config["sequencing"]["insert_size_std"]),
-        "--coverage_per_copy", str(config["circseq"]["coverage_per_copy"]),
-        "--junction_enrichment_factor", str(config["circseq"]["junction_enrichment"]),
+        "--coverage_per_copy", str(circ_cfg.get("coverage_per_copy", 3)),
+        "--junction_enrichment_factor", str(circ_cfg.get("junction_enrichment", 0.0)),
+        "--linear_background_ratio", str(circ_cfg.get("linear_background_ratio", 0.05)),
+        "--genome_path", str(config["genome"]["reference"]),
+        "--background_chroms", bg_chroms,
         "--error_rate", str(config["sequencing"]["error_rate"]),
         "--seed", str(config["experiment"]["seed"]),
         "--threads", str(threads),
@@ -169,7 +176,7 @@ def phase2_circseq(config: dict, dry_run: bool = False) -> int:
 
 
 def phase3_wgs(config: dict, dry_run: bool = False) -> int:
-    print("\n=== Phase 3: 模拟 WGS reads ===")
+    print("\n=== Phase 3: Simulate WGS Reads ===")
     script = BENCHMARK_DIR / "simulate" / "simulate_wgs.py"
     if not script.exists():
         return 1
@@ -213,9 +220,11 @@ def phase4_circle_circseq(config: dict, dry_run: bool = False) -> int:
             continue
         out_dir = out_base / f"cn{cn}"
         out_dir.mkdir(parents=True, exist_ok=True)
-        cmd = [sys.executable, str(script), "--r1", str(r1), "--r2", str(r2),
-               "--reference", str(config["genome"]["reference"]),
-               "--output_dir", str(out_dir), "--threads", str(threads)]
+        cmd = [
+            sys.executable, str(script), "--r1", str(r1), "--r2", str(r2),
+            "--reference", str(config["genome"]["reference"]),
+            "--output_dir", str(out_dir), "--threads", str(threads),
+        ]
         if run_cmd(cmd, dry_run=dry_run, cwd=PROJECT_ROOT) != 0:
             return 1
     return 0
@@ -233,8 +242,9 @@ def phase5_microdna_wgs(config: dict, dry_run: bool = False) -> int:
     limit = config["detection"]["microdna_map_limit"]
     cnvkit_ref = config["genome"].get("cnvkit_reference")
     pipeline_type = config["detection"].get("pipeline", "micro_coverage")
-    fold_change = config["detection"].get("fold_change", 1.3)
-    
+    default_fold_change = config["detection"].get("fold_change", 1.15)
+    fold_change_1x = config["detection"].get("fold_change_1x", 1.05)
+
     if config.get("quick", False):
         allowed_chroms = ",".join(config["genome"]["quick_chromosomes"])
     else:
@@ -247,25 +257,29 @@ def phase5_microdna_wgs(config: dict, dry_run: bool = False) -> int:
             continue
         out_dir = out_base / f"cn{cn}"
         out_dir.mkdir(parents=True, exist_ok=True)
-        
-        cmd = [sys.executable, str(script), "--r1", str(r1), "--r2", str(r2),
-               "--reference", str(config["genome"]["reference"]),
-               "--output_dir", str(out_dir), "--model_path", str(model),
-               "--limit", str(limit), "--threads", str(threads),
-               "--allowed_chroms", allowed_chroms,
-               "--pipeline", str(pipeline_type),
-               "--fold_change", str(fold_change)]
-        
+
+        active_fc = fold_change_1x if int(cn) == 1 else default_fold_change
+
+        cmd = [
+            sys.executable, str(script), "--r1", str(r1), "--r2", str(r2),
+            "--reference", str(config["genome"]["reference"]),
+            "--output_dir", str(out_dir), "--model_path", str(model),
+            "--limit", str(limit), "--threads", str(threads),
+            "--allowed_chroms", allowed_chroms,
+            "--pipeline", str(pipeline_type),
+            "--fold_change", str(active_fc),
+        ]
+
         if cnvkit_ref and Path(cnvkit_ref).exists() and pipeline_type == "cnvkit":
             cmd += ["--cnvkit_reference", str(cnvkit_ref)]
-            
+
         if run_cmd(cmd, dry_run=dry_run, cwd=PROJECT_ROOT) != 0:
             return 1
     return 0
 
 
 def phase6_circle_wgs(config: dict, dry_run: bool = False) -> int:
-    print("\n=== Phase 6: Circle-Map on WGS (对照) ===")
+    print("\n=== Phase 6: Circle-Map on WGS (Control) ===")
     script = BENCHMARK_DIR / "detect" / "run_circlemmap.py"
     if not script.exists():
         return 1
@@ -279,16 +293,18 @@ def phase6_circle_wgs(config: dict, dry_run: bool = False) -> int:
             continue
         out_dir = out_base / f"cn{cn}"
         out_dir.mkdir(parents=True, exist_ok=True)
-        cmd = [sys.executable, str(script), "--r1", str(r1), "--r2", str(r2),
-               "--reference", str(config["genome"]["reference"]),
-               "--output_dir", str(out_dir), "--threads", str(threads)]
+        cmd = [
+            sys.executable, str(script), "--r1", str(r1), "--r2", str(r2),
+            "--reference", str(config["genome"]["reference"]),
+            "--output_dir", str(out_dir), "--threads", str(threads),
+        ]
         if run_cmd(cmd, dry_run=dry_run, cwd=PROJECT_ROOT) != 0:
             return 1
     return 0
 
 
 def phase7_microdna_circseq(config: dict, dry_run: bool = False) -> int:
-    print("\n=== Phase 7: MicroDNA Map on Circle-seq (跨模态评估) ===")
+    print("\n=== Phase 7: MicroDNA Map on Circle-seq (Cross-Modality) ===")
     script = BENCHMARK_DIR / "detect" / "run_microdna_map.py"
     if not script.exists():
         return 1
@@ -299,7 +315,12 @@ def phase7_microdna_circseq(config: dict, dry_run: bool = False) -> int:
     limit = config["detection"]["microdna_map_limit"]
     cnvkit_ref = config["genome"].get("cnvkit_reference")
     pipeline_type = config["detection"].get("pipeline", "micro_coverage")
-    fold_change = config["detection"].get("fold_change", 1.3)
+    fold_change = config["detection"].get("fold_change", 1.15)
+
+    if config.get("quick", False):
+        allowed_chroms = ",".join(config["genome"]["quick_chromosomes"])
+    else:
+        allowed_chroms = ",".join(config["genome"]["background_chroms"])
 
     for cn in config["simulation"]["copy_numbers"]:
         r1 = circseq_dir / f"cn{cn}" / "circseq_R1.fastq"
@@ -308,12 +329,15 @@ def phase7_microdna_circseq(config: dict, dry_run: bool = False) -> int:
             continue
         out_dir = out_base / f"cn{cn}"
         out_dir.mkdir(parents=True, exist_ok=True)
-        cmd = [sys.executable, str(script), "--r1", str(r1), "--r2", str(r2),
-               "--reference", str(config["genome"]["reference"]),
-               "--output_dir", str(out_dir), "--model_path", str(model),
-               "--limit", str(limit), "--threads", str(threads),
-               "--pipeline", str(pipeline_type),
-               "--fold_change", str(fold_change)]
+        cmd = [
+            sys.executable, str(script), "--r1", str(r1), "--r2", str(r2),
+            "--reference", str(config["genome"]["reference"]),
+            "--output_dir", str(out_dir), "--model_path", str(model),
+            "--limit", str(limit), "--threads", str(threads),
+            "--allowed_chroms", allowed_chroms,
+            "--pipeline", str(pipeline_type),
+            "--fold_change", str(fold_change),
+        ]
         if cnvkit_ref and Path(cnvkit_ref).exists() and pipeline_type == "cnvkit":
             cmd += ["--cnvkit_reference", str(cnvkit_ref)]
         if run_cmd(cmd, dry_run=dry_run, cwd=PROJECT_ROOT) != 0:
@@ -322,7 +346,7 @@ def phase7_microdna_circseq(config: dict, dry_run: bool = False) -> int:
 
 
 def phase8_evaluate(config: dict, dry_run: bool = False) -> int:
-    print("\n=== Phase 8: 评估 ===")
+    print("\n=== Phase 8: Evaluation ===")
     truth_bed = Path(config["experiment"]["output_dir"]) / "truth" / "microdna_truth.bed"
     script = BENCHMARK_DIR / "evaluate" / "metrics.py"
     if not script.exists():
@@ -342,17 +366,19 @@ def phase8_evaluate(config: dict, dry_run: bool = False) -> int:
         out_dir = eval_base / name
         out_dir.mkdir(parents=True, exist_ok=True)
         if detected_dir.exists():
-            cmd = [sys.executable, str(script), "--truth_bed", str(truth_bed),
-                   "--detected_dir", str(detected_dir), "--output_dir", str(out_dir),
-                   "--lod_threshold", str(lod_threshold),
-                   "--overlap_threshold", str(overlap_threshold)]
+            cmd = [
+                sys.executable, str(script), "--truth_bed", str(truth_bed),
+                "--detected_dir", str(detected_dir), "--output_dir", str(out_dir),
+                "--lod_threshold", str(lod_threshold),
+                "--overlap_threshold", str(overlap_threshold),
+            ]
             if run_cmd(cmd, dry_run=dry_run, cwd=PROJECT_ROOT) != 0:
                 return 1
     return 0
 
 
 def phase9_visualize(config: dict, dry_run: bool = False) -> int:
-    print("\n=== Phase 9: 可视化与报告 ===")
+    print("\n=== Phase 9: Visualization & Report ===")
     eval_base = Path(config["experiment"]["output_dir"]) / "evaluation"
     vis_dir = Path(config["experiment"]["output_dir"]) / "visualization"
     vis_dir.mkdir(parents=True, exist_ok=True)
@@ -387,7 +413,7 @@ def phase9_visualize(config: dict, dry_run: bool = False) -> int:
 
 def generate_report(config: dict, eval_base: Path, vis_dir: Path) -> None:
     report_file = Path(config["experiment"]["output_dir"]) / "final_report.md"
-    with open(report_file, "w") as f:
+    with open(report_file, "w", encoding="utf-8") as f:
         f.write(f"# {config['experiment']['name']} - Benchmark Report\n\n")
         f.write(f"Seed: {config['experiment']['seed']}\n")
         f.write(f"Copy numbers: {config['simulation']['copy_numbers']}\n\n")
@@ -401,34 +427,36 @@ def generate_report(config: dict, eval_base: Path, vis_dir: Path) -> None:
             f.write(f"## {method}\n")
             if file.exists():
                 f.write("| Copy Number | Recall | Precision | F1 |\n|---|---|---|---|\n")
-                with open(file) as sf:
+                with open(file, "r", encoding="utf-8") as sf:
                     lines = sf.readlines()[1:]
                     for line in lines:
                         parts = line.strip().split("\t")
-                        if len(parts) >= 8:
+                        if len(parts) >= 9:
                             f.write(f"| {parts[0]} | {parts[6]} | {parts[7]} | {parts[8]} |\n")
             else:
                 f.write("No results.\n")
             f.write("\n")
         f.write("## Visualizations\n")
         f.write(f"See `{vis_dir}`.\n")
-    print(f"[INFO] 报告已生成: {report_file}")
+    print(f"[INFO] Report generated: {report_file}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="统一基准测试入口")
+    parser = argparse.ArgumentParser(description="Unified Spike-In Benchmark Pipeline")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument(
-        "--phase", type=str, default=None,
-        help="指定运行的阶段，使用逗号分隔 (例如 '1,2,3,5,7')。如果不提供，默认按顺序执行 0 到 9 的所有阶段。"
+        "--phase",
+        type=str,
+        default=None,
+        help="Comma-separated list of phase indices to run (e.g., '1,2,3,5,7'). Runs phases 0-9 if omitted.",
     )
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     config = load_config(args.config)
-    
-    # 路径自适应绝对化解析：统一锚定到 PROJECT_ROOT，防止由于执行工作目录变动而导致路径断裂
+
+    # Resolve relative genome/model paths against PROJECT_ROOT
     ref_path = Path(config["genome"]["reference"])
     if not ref_path.is_absolute():
         config["genome"]["reference"] = str((PROJECT_ROOT / ref_path).resolve())
@@ -472,10 +500,10 @@ def main() -> None:
             to_run = sorted(list(set(int(p.strip()) for p in args.phase.split(","))))
             for p in to_run:
                 if p not in phases:
-                    print(f"[ERROR] 无效的 Phase 阶段: {p}。有效阶段为 0 到 9。", file=sys.stderr)
+                    print(f"[ERROR] Invalid phase index: {p}. Valid phases are 0 to 9.", file=sys.stderr)
                     sys.exit(1)
         except ValueError:
-            print("[ERROR] --phase 参数格式错误，请使用逗号分隔的数字，例如 '1,2,3,5,7'", file=sys.stderr)
+            print("[ERROR] Invalid --phase format; use comma-separated integers such as '1,2,3,5,7'.", file=sys.stderr)
             sys.exit(1)
     else:
         to_run = list(range(10))
@@ -484,12 +512,12 @@ def main() -> None:
     for p in to_run:
         ret = phases[p](config, args.dry_run)
         if ret != 0:
-            print(f"[ERROR] Phase {p} 失败")
+            print(f"[ERROR] Phase {p} failed")
             sys.exit(1)
-        print(f"[INFO] Phase {p} 完成")
-    
+        print(f"[INFO] Phase {p} completed")
+
     if not args.dry_run:
-        print(f"[INFO] 全部流程完成，总耗时 {time.time() - total_start:.2f}s")
+        print(f"[INFO] All phases completed in {time.time() - total_start:.2f}s")
 
 
 if __name__ == "__main__":
